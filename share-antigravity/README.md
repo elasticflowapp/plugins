@@ -74,10 +74,12 @@ session is not saying yes to a result.
   without a picture.
 - A page that is not listed — one a script made, one outside the folder the conversation runs in — is
   listed when you name it. A page that is a symbolic link is not published.
-- A private session shows its results to no one. Publishing the session again
-  without a result takes that result down.
-- Up to 12 results in one publish; a page at most 8 MB, a result at most 20 MB
-  and 81 files.
+- A private session attached to a Private Space serves its live deliverables to
+  authorized Space teammates; otherwise private deliverables stay visible only to
+  the owner. Publishing the session again without a result takes that result down.
+- Up to 2,000 deliverables in one publish (automatically streamed in chunked
+  batches); a single deliverable file at most 8 MB, a deliverable bundle at most
+  20 MB and 81 files.
 
 The pages are named by the server, from the session's record: the plugin does
 not read the conversation. A name from the server is used only when it is a

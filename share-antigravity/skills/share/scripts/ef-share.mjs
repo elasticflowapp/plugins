@@ -21,7 +21,7 @@ import {
 } from "./lib/transcript.mjs"
 import { groupCandidates, selectRedactions, uploadSnapshot } from "./lib/upload.mjs"
 import {
-  VERIFY_LIMIT_MS, bounded, listId, listResultsBounded, pagesFromAnswer, parseResultSelection, planResultsUploadFitting, readListing, resultsForDisplay, roomForResults,
+  VERIFY_LIMIT_MS, bounded, listId, listResultsBounded, pagesFromAnswer, parseResultSelection, planResultsUploadBatches, readListing, resultsForDisplay, roomForResults,
   sha256Hex, takeResultPreviews, writeListing,
 } from "./lib/results.mjs"
 
@@ -219,7 +219,7 @@ function pictureFileFor(snapshot, id) {
 }
 
 /** The name of a preview picture `send-results` wrote for the snapshot `<id>.transcript.jsonl`. */
-const pictureName = (id) => new RegExp(`^${id}\\.preview\\.\\d{1,3}\\.png$`)
+const pictureName = (id) => new RegExp(`^${id}\\.preview\\.\\d{1,5}\\.png$`)
 
 /**
  * The pages that could be published as results, listed and written beside the
@@ -380,14 +380,16 @@ async function sendResults(f) {
   const taken = f.pictures === "none"
     ? { previews: new Map(), notes: [] }
     : await takeResultPreviews(listing, ids, (id) => pictureFileFor(f.snapshot, id))
-  const plan = planResultsUploadFitting({ snapshot: Buffer.from(text), listing, ids, previews: taken.previews })
+  const plan = planResultsUploadBatches({ snapshot: Buffer.from(text), listing, ids, previews: taken.previews })
   if (plan.errors.length > 0) notSent(plan.errors)
 
   const responseFile = responseFileFor(f.snapshot)
   const before = storedAnswer(responseFile)
   let answer
   try {
-    answer = await uploadSnapshot({ snapshotPath: f.snapshot, url: f.url, ticket, parts: plan.parts })
+    for (const batch of plan.batches) {
+      answer = await uploadSnapshot({ snapshotPath: f.snapshot, url: f.url, ticket, parts: batch.parts })
+    }
   } catch (e) {
     fail(e.message)
   }
