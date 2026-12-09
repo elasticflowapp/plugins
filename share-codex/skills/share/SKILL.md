@@ -17,8 +17,18 @@ run.
 `SCRIPT` below is `scripts/ef-share.mjs` in the directory of this `SKILL.md`. Run it
 with `node` (18 or newer). If `node` is missing, say so and stop.
 
-The `share_*` tools (`share_begin`, `share_publish`, `share_status`, `share_update`,
-`share_delete`) are the tools of the `share` MCP server this plugin bundles.
+The `share_*`, `space_*`, and `comments_*` tools (`share_begin`, `share_publish`, `share_status`, `share_update`,
+`share_delete`, `space_list`, `space_add_session`, `comments_list`, `comments_reply`, `comments_resolve`)
+are the tools of the `share` MCP server this plugin bundles.
+
+## Fast actions on Collaborative Spaces & review comments
+
+- **List Spaces (`space_list`) / attach or supersede v2 (`space_add_session`).** Use `space_list` to discover
+  Spaces the user can publish into, and `space_add_session({ spaceSlug, sessionId, supersedesSessionId })` to
+  attach a session or supersede an earlier revision with automatic comment re-anchoring.
+- **Read, reply & resolve review comments (`comments_list`, `comments_reply`, `comments_resolve`).** Pull open
+  `@Agent` deliverable or session-turn threads with `comments_list`, apply edits, publish `v2`, and resolve
+  addressed threads with `comments_reply` / `comments_resolve`.
 
 ## Fast actions on an already-published session (no re-upload needed)
 
@@ -157,9 +167,10 @@ The `share_*` tools (`share_begin`, `share_publish`, `share_status`, `share_upda
      contacts the hosts in `loads_from_network` from here (a page that uses
      WebRTC can also reach other addresses). The user is told where the picture
      is before anything is public, and a result can be published without one.
-   - The user may pick any of them, up to 12; "the session only" is always an
-     answer. A private session shows its results to no one: they are stored and
-     appear when the session is made unlisted or public.
+   - The user may pick any of them, up to 2,000 (comma-separated ids or ranges like `1-262`; large sets
+     upload automatically in chunked multi-batch requests over the 30-minute ticket); "the session only" is always
+     an answer. Private sessions attached to a Private Space with owner consent serve live deliverables to
+     authorized Space teammates; otherwise private deliverables stay visible only to the owner.
    - If the user names a page that is not listed — one a script made, one
      outside this session's folder — list it and ask again from the new output:
      ```
@@ -259,7 +270,7 @@ The `share_*` tools (`share_begin`, `share_publish`, `share_status`, `share_upda
    out the ones that are `null`. If the command fails, publish without them.
 
 9. **Publish.** Call `share_publish` with
-   `{ stagingId, visibility, title, summary, tags, tos, redactions, chapters, language, skills, plugins, ...(replaceConfirmed ? { replace: true } : {}) }`
+   `{ stagingId, visibility, title, summary, tags, tos, redactions, chapters, language, skills, plugins, ...(replaceConfirmed ? { replace: true } : {}), ...(spaceSlugs ? { spaceSlugs, grantSpaceViewers: true } : {}), ...(supersedesSessionId ? { supersedesSessionId } : {}) }`
    (without the fields you were told to leave out; set `replace: true` ONLY when the
    user explicitly confirmed replacing a diverged publication in this turn).
    `stagingId` is the one the upload you are publishing was sent under — the second

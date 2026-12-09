@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-09
+
+### Fixed
+- **Bundled multi-file HTML deliverables (Vite, Three.js, React/Vue/Svelte SPAs).**
+  `upload` and `send-results` now promote unbuilt bundler source HTML
+  (`<script src="/src/…">` importing bare npm packages without an `importmap` or
+  stylesheets in JS) to its fresh compiled `{dist,build,out}/<entry>.html`,
+  skip missing server-inferred build candidates without counting them as deleted
+  files, bundle site-root-relative (`/assets/…`, `/cover.jpg`, CSS
+  `url(/assets/…woff2)`), document-relative (`assets/lazy.css`), and dynamically
+  concatenated JS asset directories (`'/textures/' + name + '.jpg'`) confined
+  inside the page's folder, and rewrite root-relative URLs with an isolated
+  in-memory `Storage` fallback during headless preview capture.
+
 ## [0.4.0] - 2026-11-25
 
 ### Added

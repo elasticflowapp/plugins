@@ -19,7 +19,7 @@ import path from "node:path"
 import { codexHome, describeRollout, findRollout, isThreadId, publishMarker, rolloutThreadId, sessionFolders, snapshotOf } from "./lib/rollout.mjs"
 import { groupCandidates, selectRedactions, uploadSnapshot } from "./lib/upload.mjs"
 import {
-  VERIFY_LIMIT_MS, bounded, listId, listResultsBounded, pagesFromAnswer, parseResultSelection, planResultsUploadFitting, readListing, resultsForDisplay, roomForResults,
+  VERIFY_LIMIT_MS, bounded, listId, listResultsBounded, pagesFromAnswer, parseResultSelection, planResultsUploadBatches, readListing, resultsForDisplay, roomForResults,
   sha256Hex, takeResultPreviews, writeListing,
 } from "./lib/results.mjs"
 import { extractProvenance } from "./lib/provenance.mjs"
@@ -185,7 +185,7 @@ function pictureFileFor(snapshot, id) {
 }
 
 /** The name of a preview picture `send-results` wrote for the snapshot `<id>.rollout.jsonl`. */
-const pictureName = (id) => new RegExp(`^${id}\\.preview\\.\\d{1,3}\\.png$`)
+const pictureName = (id) => new RegExp(`^${id}\\.preview\\.\\d{1,5}\\.png$`)
 
 /**
  * The pages that could be published as results, listed and written beside the
@@ -365,14 +365,16 @@ async function sendResults(f) {
         "run it again outside the sandbox — that takes the user's approval for this one run — or add --pictures none to publish the result without a picture",
     ])
   }
-  const plan = planResultsUploadFitting({ snapshot: Buffer.from(text), listing, ids, previews: taken.previews })
+  const plan = planResultsUploadBatches({ snapshot: Buffer.from(text), listing, ids, previews: taken.previews })
   if (plan.errors.length > 0) notSent(plan.errors)
 
   const responseFile = responseFileFor(f.snapshot)
   const before = storedAnswer(responseFile)
   let answer
   try {
-    answer = await uploadSnapshot({ snapshotPath: f.snapshot, url: f.url, ticket, parts: plan.parts })
+    for (const batch of plan.batches) {
+      answer = await uploadSnapshot({ snapshotPath: f.snapshot, url: f.url, ticket, parts: batch.parts })
+    }
   } catch (e) {
     fail(e.message)
   }

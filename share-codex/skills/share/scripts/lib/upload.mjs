@@ -46,8 +46,14 @@ export async function uploadSnapshot({ snapshotPath, url, ticket, parts = null, 
   }
   if (!ticket) throw new Error("missing upload ticket (call share_begin first)")
   const form = new FormData()
-  if (parts) for (const p of parts) form.append(p.name, p.blob, p.filename)
-  else form.append("session.jsonl", new Blob([fs.readFileSync(snapshotPath)], { type: "application/jsonl" }), "session.jsonl")
+  if (parts) {
+    for (const p of parts) {
+      if (typeof p.value === "string") form.append(p.name, p.value)
+      else form.append(p.name, p.blob, p.filename)
+    }
+  } else {
+    form.append("session.jsonl", new Blob([fs.readFileSync(snapshotPath)], { type: "application/jsonl" }), "session.jsonl")
+  }
   let res
   try {
     // A redirect is never followed: the address was checked, its target was not,

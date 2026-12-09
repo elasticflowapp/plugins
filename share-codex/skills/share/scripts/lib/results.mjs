@@ -53,14 +53,16 @@ export const RESULT_LIMITS = {
   maxAssets: 80,
   maxDepth: 3,
   /** pages the session wrote that are listed; a page the person named is always listed on top of these */
-  maxCandidates: 12,
+  maxCandidates: 2000,
 }
 
-/** Results one upload may carry (the server's limit: viewer/lib/uploads/staged-upload.ts UPLOAD_LIMITS.results). */
-export const MAX_RESULTS_PER_UPLOAD = 12
+/** Results one publish may carry (the server's limit: viewer/lib/uploads/staged-upload.ts UPLOAD_LIMITS.results). */
+export const MAX_RESULTS_PER_UPLOAD = 2000
+/** Max results packed into a single HTTP request before chunking into append batches (FR-083 BT-07). */
+export const MAX_RESULTS_PER_HTTP_BATCH = 40
 
 /** Page names read from one server answer (the server sends at most this many). */
-export const MAX_NAMED_BY_SERVER = 50
+export const MAX_NAMED_BY_SERVER = 2000
 const MAX_PATH_CHARS = 1024
 
 /** Up to this size the snapshot goes uncompressed. */
@@ -89,8 +91,10 @@ const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v)
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
 const UNPRINTABLE_ALL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu
 
-/** Asset types a page can load. Anything else a reference points at stays on disk. */
-const ASSET_EXT = new Set(Object.keys(RESULT_MIME).filter((ext) => !ENTRY_EXT.has(ext)))
+/** HTML pages whose sub-resources are crawled; standalone deliverables may also be CSV/TSV/PDF/MD/images. */
+const HTML_EXT = new Set([".html", ".htm"])
+/** Asset types an HTML page can load. Anything else a reference points at stays on disk. */
+const ASSET_EXT = new Set(Object.keys(RESULT_MIME).filter((ext) => !HTML_EXT.has(ext)))
 
 function isEntry(p) { return ENTRY_EXT.has(path.extname(p).toLowerCase()) }
 
@@ -139,6 +143,14 @@ export function nameCollides(taken, key) {
 const TEMPLATE_PATH_RE = /(^|\/)(template|skeleton|boilerplate)[^/]*\.html?$/i
 const BUILD_PLACEHOLDER_RE = /\/\*__[A-Z0-9_]+__\*\//
 const MUSTACHE_PLACEHOLDER_RE = /\{\{[^}]{1,80}\}\}/
+const COMPILED_BUILD_DIRS = ["dist", "build", "out"]
+const UNCOMPILED_SCRIPT_EXT_RE = /\.(?:tsx?|jsx|vue|svelte)$/i
+const BARE_ESM_IMPORT_RE =
+  /(?:^|[\r\n;])\s*import\s+(?:[\w*{}\s,$\r\n]{1,400}?\bfrom\s+)?["'](?![./]|https?:|data:|blob:)(?:@[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)(?:\/[^"'\r\n]*)?["']/
+const BARE_DYNAMIC_IMPORT_RE =
+  /\bimport\(\s*["'](?![./]|https?:|data:|blob:)(?:@[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)(?:\/[^"'\r\n]*)?["']\s*\)/
+const BUNDLER_STYLE_IMPORT_RE =
+  /(?:^|[\r\n;])\s*import\s+["'][^"'\r\n]+\.(?:css|scss|sass|less)(?:\?[^"'\r\n]*)?["']\s*(?:;|$|\r|\n)/
 
 /** True when a file looks like an unexpanded build template / skeleton rather than a real deliverable. */
 export function detectTemplateHint(filePath, entryText, bytes) {
@@ -152,8 +164,8 @@ export function detectTemplateHint(filePath, entryText, bytes) {
 }
 
 function isExecutableScriptTag(attrs) {
-  if (/\bsrc\s*=/i.test(attrs)) return false
-  const tm = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs)
+  if (/(?:^|\s)src\s*=/i.test(attrs)) return false
+  const tm = /(?:^|\s)type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs)
   if (!tm) return true
   const raw = (tm[1] ?? tm[2] ?? tm[3] ?? "").trim().toLowerCase()
   const mime = raw.split(";")[0].trim()
@@ -164,8 +176,8 @@ function refsInHtml(html) {
   const out = []
   const attr = (v) => decodeEntities(v ?? "")
   // src / poster / data on any element; href only on <link> (an <a href> is navigation, not a dependency)
-  for (const m of html.matchAll(/\b(?:src|poster|data)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) out.push(attr(m[1] ?? m[2]))
-  for (const m of html.matchAll(/<link\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) out.push(attr(m[1] ?? m[2]))
+  for (const m of html.matchAll(/\b(?:src|poster|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi)) out.push(attr(m[1] ?? m[2] ?? m[3]))
+  for (const m of html.matchAll(/<link\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi)) out.push(attr(m[1] ?? m[2] ?? m[3]))
   for (const m of html.matchAll(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
     for (const cand of attr(m[1] ?? m[2]).split(",")) out.push(cand.trim().split(/\s+/)[0] ?? "")
   }
@@ -195,6 +207,163 @@ function refsInJs(js) {
     if (ASSET_EXT.has(path.extname(m[2]).toLowerCase())) out.push(m[2])
   }
   return out
+}
+
+function dynamicAssetDirsInJs(js) {
+  const dirs = new Set()
+  for (const m of js.matchAll(/`((?:\.{0,2}\/)?(?!\/)[\w@%+~.\-]{1,80}(?:\/[\w@%+~.\-]{1,80}){0,8}\/)\$\{[^`\r\n]{1,120}\}/g)) {
+    dirs.add(m[1])
+  }
+  for (const m of js.matchAll(/(["'`])((?:\.{0,2}\/)?(?!\/)[\w@%+~.\-]{1,80}(?:\/[\w@%+~.\-]{1,80}){0,8}\/)\1\s*\+/g)) {
+    dirs.add(m[2])
+  }
+  return [...dirs]
+}
+
+function expandDynamicAssetDir(root, fromFile, dirRef, limit) {
+  if (limit <= 0) return []
+  let decodedDir
+  try { decodedDir = decodeURIComponent(dirRef) } catch { decodedDir = dirRef }
+  const candidates = decodedDir.startsWith("/")
+    ? [path.resolve(root, decodedDir.replace(/^\/+/, ""))]
+    : !decodedDir.startsWith("./") && !decodedDir.startsWith("../") && path.dirname(fromFile) !== root
+      ? [path.resolve(path.dirname(fromFile), decodedDir), path.resolve(root, decodedDir)]
+      : [path.resolve(path.dirname(fromFile), decodedDir)]
+  let dirReal = null
+  for (const target of candidates) {
+    if (!inside(root, target)) continue
+    try {
+      const candidateReal = fs.realpathSync(target)
+      if (inside(root, candidateReal) && fs.statSync(candidateReal).isDirectory()) {
+        dirReal = candidateReal
+        break
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  if (!dirReal) return []
+  const found = []
+  const stack = [{ dir: dirReal, depth: 0 }]
+  while (stack.length > 0 && found.length < limit) {
+    const cur = stack.pop()
+    let entries
+    try { entries = fs.readdirSync(cur.dir, { withFileTypes: true }) } catch { continue }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const d of entries) {
+      if (found.length >= limit) break
+      if (d.name.startsWith(".") || d.isSymbolicLink()) continue
+      const full = path.join(cur.dir, d.name)
+      if (d.isDirectory()) {
+        if (cur.depth + 1 < 3 && d.name !== "node_modules") stack.push({ dir: full, depth: cur.depth + 1 })
+        continue
+      }
+      if (!d.isFile()) continue
+      if (!ASSET_EXT.has(path.extname(d.name).toLowerCase())) continue
+      const relToRoot = path.relative(root, full).split(path.sep).join("/")
+      if (relToRoot && !relToRoot.startsWith("..")) found.push(`/${relToRoot}`)
+    }
+  }
+  return found
+}
+
+function stripJsCommentsForImportScan(src) {
+  return src.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^\s*\/\/.*$/gm, "")
+}
+
+export function detectUnbuiltBundlerSource(entryReal, htmlText) {
+  const hasImportMap = /<script\b[^>]*\btype\s*=\s*(?:"\s*importmap\s*"|'\s*importmap\s*'|importmap\b)/i.test(htmlText)
+  const root = path.dirname(entryReal)
+  for (const m of htmlText.matchAll(/<script\b([^>]*)>/gi)) {
+    const attrs = m[1] ?? ""
+    const sm = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs)
+    if (!sm) continue
+    const rawSrc = decodeEntities(sm[1] ?? sm[2] ?? sm[3] ?? "").trim()
+    if (!rawSrc || NOT_A_FILE.test(rawSrc) || REMOTE.test(rawSrc)) continue
+    const clean = rawSrc.split(/[?#]/)[0]
+    if (!clean) continue
+    if (UNCOMPILED_SCRIPT_EXT_RE.test(clean)) return { unbuilt: true, scriptRef: rawSrc }
+    if (hasImportMap) continue
+    let decoded
+    try { decoded = decodeURIComponent(clean) } catch { decoded = clean }
+    const target = decoded.startsWith("/")
+      ? path.resolve(root, decoded.replace(/^\/+/, ""))
+      : path.resolve(root, decoded)
+    if (!inside(root, target)) continue
+    let scriptReal
+    try {
+      scriptReal = fs.realpathSync(target)
+      if (!inside(root, scriptReal) || !fs.statSync(scriptReal).isFile()) continue
+    } catch {
+      continue
+    }
+    const ext = path.extname(scriptReal).toLowerCase()
+    if (ext !== ".js" && ext !== ".mjs") continue
+    let sample
+    try {
+      const fd = fs.openSync(scriptReal, "r")
+      try {
+        const buf = Buffer.alloc(65536)
+        const n = fs.readSync(fd, buf, 0, buf.length, 0)
+        sample = stripJsCommentsForImportScan(buf.subarray(0, n).toString("utf-8"))
+      } finally {
+        fs.closeSync(fd)
+      }
+    } catch {
+      continue
+    }
+    if (
+      BARE_ESM_IMPORT_RE.test(sample) ||
+      BARE_DYNAMIC_IMPORT_RE.test(sample) ||
+      BUNDLER_STYLE_IMPORT_RE.test(sample)
+    ) {
+      return { unbuilt: true, scriptRef: rawSrc }
+    }
+  }
+  return { unbuilt: false, scriptRef: null }
+}
+
+function findCompiledBuildOutput(srcHtmlReal, roots) {
+  let srcStat
+  try {
+    srcStat = fs.statSync(srcHtmlReal)
+    if (!srcStat.isFile()) return null
+  } catch {
+    return null
+  }
+  if (srcStat.size > 512 * 1024) return null
+  const srcBytes = readBytes(srcHtmlReal)
+  if (!srcBytes) return null
+  if (!detectUnbuiltBundlerSource(srcHtmlReal, srcBytes.toString("utf-8")).unbuilt) return null
+
+  const dir = path.dirname(srcHtmlReal)
+  const baseName = path.basename(srcHtmlReal)
+  for (const buildDir of COMPILED_BUILD_DIRS) {
+    const candidate = path.join(dir, buildDir, baseName)
+    let lst
+    try {
+      lst = fs.lstatSync(candidate)
+      if (!lst.isFile() || lst.isSymbolicLink()) continue
+    } catch {
+      continue
+    }
+    if (lst.mtimeMs < srcStat.mtimeMs - 5_000) continue
+    let outReal
+    try {
+      outReal = fs.realpathSync.native(candidate)
+      if (!inside(dir, outReal)) continue
+    } catch {
+      continue
+    }
+    const root = roots.real.find((r) => inside(r, outReal))
+    if (!root) continue
+    if (path.relative(root, outReal).split(path.sep).slice(0, -1).some(NOT_THE_SESSIONS_OWN)) continue
+    const outBytes = readBytes(outReal)
+    if (!outBytes) continue
+    if (detectUnbuiltBundlerSource(outReal, outBytes.toString("utf-8")).unbuilt) continue
+    return { path: outReal, mtimeIso: new Date(lst.mtimeMs).toISOString() }
+  }
+  return null
 }
 
 function inside(root, p) {
@@ -252,15 +421,56 @@ export function describeResult(entryPath) {
   const nameKey = (rel) => rel.normalize("NFC").toLowerCase()
   const taken = new Set([nameKey(path.basename(entryPath))])
 
+  const entryExt = path.extname(entryPath).toLowerCase()
+  if (!HTML_EXT.has(entryExt)) {
+    return {
+      bytes: entryData.length,
+      sha256: sha256Hex(entryData),
+      isTemplateHint: false,
+      assets: [],
+      skipped: [],
+      remote_hosts: [],
+      total_bytes: entryData.length,
+      blocked: null,
+    }
+  }
+
   const entryText = entryData.toString("utf-8")
-  const isTemplateHint = detectTemplateHint(entryPath, entryText, entryData.length)
+  const bundlerSource = detectUnbuiltBundlerSource(entryReal, entryText)
+  const isTemplateHint = bundlerSource.unbuilt || detectTemplateHint(entryPath, entryText, entryData.length)
+  if (bundlerSource.unbuilt) {
+    const safeScriptRef = String(bundlerSource.scriptRef ?? "")
+      .slice(0, 120)
+      .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "?")
+    return {
+      bytes: entryData.length,
+      sha256: sha256Hex(entryData),
+      isTemplateHint: true,
+      assets: [],
+      skipped: [],
+      remote_hosts: [],
+      total_bytes: entryData.length,
+      blocked: `unbuilt bundler source page (${safeScriptRef} imports unbundled packages or stylesheets) — build the project first and publish the compiled HTML (for example dist/${path.basename(entryPath)})`,
+    }
+  }
   const queue = [{ file: entryReal, depth: 0, text: entryText }]
   const visited = new Set([entryReal])
 
   while (queue.length > 0) {
     const { file, depth, text } = queue.shift()
     const ext = path.extname(file).toLowerCase()
-    const refs = ENTRY_EXT.has(ext) ? refsInHtml(text) : ext === ".css" ? refsInCss(text) : (ext === ".js" || ext === ".mjs") ? refsInJs(text) : []
+    const refs = HTML_EXT.has(ext)
+      ? refsInHtml(text)
+      : ext === ".css"
+        ? refsInCss(text)
+        : (ext === ".js" || ext === ".mjs")
+          ? [
+              ...refsInJs(text),
+              ...dynamicAssetDirsInJs(text).flatMap((dirRef) =>
+                expandDynamicAssetDir(root, file, dirRef, L.maxAssets - assets.size + 4),
+              ),
+            ]
+          : []
     for (const raw of refs) {
       const ref = raw.trim()
       if (!ref || NOT_A_FILE.test(ref)) continue
@@ -272,12 +482,43 @@ export function describeResult(entryPath) {
       if (!clean) continue
       let decoded
       try { decoded = decodeURIComponent(clean) } catch { decoded = clean }
-      if (decoded.startsWith("/") || /^[A-Za-z]:[\\/]/.test(decoded)) { skipped.set(ref, "absolute path — only files beside the page are published"); continue }
-      const target = path.resolve(path.dirname(file), decoded)
-      let real
-      try { real = fs.realpathSync(target) } catch {
-        const entity = UNDECODED_ENTITY.exec(ref)
-        skipped.set(ref, entity ? `not found on disk as written — "${entity[0]}" is an HTML entity this tool does not decode; write the character itself` : "not found on disk")
+      if (/^[A-Za-z]:[\\/]/.test(decoded)) { skipped.set(ref, "absolute path — only files beside the page are published"); continue }
+      const isRootRelative = decoded.startsWith("/")
+      let target
+      if (isRootRelative) {
+        const relFromRoot = decoded.replace(/^\/+/, "")
+        target = path.resolve(root, relFromRoot)
+        if (!relFromRoot || !inside(root, target)) {
+          skipped.set(ref, "absolute path — only files beside the page are published")
+          continue
+        }
+      } else {
+        target = path.resolve(path.dirname(file), decoded)
+      }
+      let real = null
+      try {
+        real = fs.realpathSync(target)
+      } catch {
+        if (
+          !isRootRelative &&
+          (ext === ".js" || ext === ".mjs") &&
+          !decoded.startsWith("./") &&
+          !decoded.startsWith("../") &&
+          path.dirname(file) !== root
+        ) {
+          const docRelTarget = path.resolve(root, decoded)
+          if (inside(root, docRelTarget)) {
+            try { real = fs.realpathSync(docRelTarget) } catch { real = null }
+          }
+        }
+      }
+      if (real === null) {
+        if (isRootRelative) {
+          skipped.set(ref, "absolute path — only files beside the page are published")
+        } else {
+          const entity = UNDECODED_ENTITY.exec(ref)
+          skipped.set(ref, entity ? `not found on disk as written — "${entity[0]}" is an HTML entity this tool does not decode; write the character itself` : "not found on disk")
+        }
         continue
       }
       if (visited.has(real)) continue
@@ -343,7 +584,7 @@ export function pagesFromAnswer(answer) {
     seen.add(p)
     const count = (v) => (Number.isInteger(v) && v >= 0 && v < 1e6 ? v : 0)
     const at = typeof raw.last_touched_at === "string" && raw.last_touched_at.length <= 40 && !Number.isNaN(Date.parse(raw.last_touched_at)) ? raw.last_touched_at : null
-    pages.push({ path: p, writes: count(raw.writes), edits: count(raw.edits), last_touched_at: at })
+    pages.push({ path: p, writes: count(raw.writes), edits: count(raw.edits), last_touched_at: at, ...(raw.inferred === true ? { inferred: true } : {}) })
   }
   const total = Number.isInteger(answer.resultCandidates.total_pages) ? answer.resultCandidates.total_pages : list.length
   return { known: true, pages, unusable, more: Math.max(0, total - Math.min(list.length, MAX_NAMED_BY_SERVER)) }
@@ -444,11 +685,24 @@ export function selectPages({ pages = [], folders = [], named = [], cwd = proces
   for (const page of pages) {
     if (namedPaths.has(page.path)) continue
     const at = locate(page.path, roots)
-    if (at.not) { not[at.not]++; continue }
+    if (at.not) {
+      if (!(at.not === "gone" && page.inferred === true)) not[at.not]++
+      continue
+    }
+    let resolvedFile = at.file
+    let resolvedLast = page.last_touched_at
+    if (HTML_EXT.has(path.extname(resolvedFile).toLowerCase())) {
+      const compiled = findCompiledBuildOutput(resolvedFile, roots)
+      if (compiled) {
+        resolvedFile = compiled.path
+        if (!resolvedLast || compiled.mtimeIso > resolvedLast) resolvedLast = compiled.mtimeIso
+      }
+    }
     // one file is one page, under whatever spellings it was named
-    if (seen.has(at.file) || namedPaths.has(at.file)) continue
-    seen.add(at.file)
-    rest.push({ ...page, path: at.file })
+    if (seen.has(resolvedFile) || namedPaths.has(resolvedFile)) continue
+    seen.add(resolvedFile)
+    const { inferred: _inferred, ...restPage } = page
+    rest.push({ ...restPage, path: resolvedFile, last_touched_at: resolvedLast })
   }
   const listed = rest.slice(0, RESULT_LIMITS.maxCandidates)
   if (rest.length > listed.length) {
@@ -584,9 +838,26 @@ export function readListing(file, snapshotSha256) {
 
 export function parseResultSelection(raw) {
   if (typeof raw !== "string" || !raw.trim()) throw new Error('--results takes a comma-separated list of result ids, for example "1,3"')
-  const ids = raw.split(",").map((s) => s.trim()).filter(Boolean)
-  if (ids.length === 0 || ids.some((s) => !/^\d{1,3}$/.test(s) || Number(s) < 1)) throw new Error(`--results takes a comma-separated list of result ids, got "${raw}"`)
-  return [...new Set(ids.map(Number))]
+  const tokens = raw.split(",").map((s) => s.trim()).filter(Boolean)
+  if (tokens.length === 0) throw new Error(`--results takes a comma-separated list of result ids, got "${raw}"`)
+  const out = []
+  for (const tok of tokens) {
+    const range = /^(\d{1,5})-(\d{1,5})$/.exec(tok)
+    if (range) {
+      const start = Number(range[1])
+      const end = Number(range[2])
+      if (start < 1 || end < start || end > 99999 || end - start + 1 > MAX_RESULTS_PER_UPLOAD) {
+        throw new Error(`--results takes a comma-separated list of result ids, got "${raw}"`)
+      }
+      for (let id = start; id <= end; id++) out.push(id)
+      continue
+    }
+    if (!/^\d{1,5}$/.test(tok) || Number(tok) < 1 || Number(tok) > 99999) {
+      throw new Error(`--results takes a comma-separated list of result ids, got "${raw}"`)
+    }
+    out.push(Number(tok))
+  }
+  return [...new Set(out)]
 }
 
 /** A sha256 as the list records it. */
@@ -777,7 +1048,7 @@ export async function takeResultPreviews(listing, ids, pictureFile, capture = ca
   // the picture is uploaded, so a page that loads a file the result may not carry is not photographed.
   const wanted = ids
     .map((id) => chosenResult(listing, id).r)
-    .filter(Boolean)
+    .filter((r) => Boolean(r) && HTML_EXT.has(path.extname(r.entry).toLowerCase()))
     .map((r) => ({ r, listed: resultFiles(r) }))
     .filter((w) => w.listed.problem === null)
   if (wanted.length === 0) return { previews, notes }
@@ -913,4 +1184,87 @@ export function planResultsUploadFitting(args) {
   const ids = plan.sent.results.filter((r) => r.preview).map((r) => r.id)
   without.notes.push(`the preview pictures of result${ids.length === 1 ? "" : "s"} ${ids.join(", ")} were left out: with them the upload would be over the size the endpoint takes`)
   return without
+}
+
+/**
+ * Multi-batch chunked upload planner (`FR-083 BT-07`, up to 2,000 deliverables):
+ * - When `ids.length <= maxPerBatch` and fits in 1 request, returns 1 batch identical to `planResultsUploadFitting`.
+ * - When `ids.length > maxPerBatch`, splits into batch 0 (`batch_index=0`, snapshot + first slice) and
+ *   append batches (`batch_index=k`, `results_only=1`, results-only slice) sharing one 30m ticket.
+ */
+export function planResultsUploadBatches({
+  snapshot,
+  listing,
+  ids,
+  previews = new Map(),
+  budget = uploadBudget(),
+  maxPerBatch = MAX_RESULTS_PER_HTTP_BATCH,
+}) {
+  if (ids.length <= maxPerBatch) {
+    const single = planResultsUploadFitting({ snapshot, listing, ids, previews, budget })
+    return {
+      batches: single.errors.length === 0 ? [{ batchIndex: 0, resultsOnly: false, parts: single.parts, sent: single.sent }] : [],
+      errors: single.errors,
+      notes: single.notes,
+      sent: single.sent,
+    }
+  }
+  if (ids.length > MAX_RESULTS_PER_UPLOAD) {
+    return {
+      batches: [],
+      errors: [`${ids.length} results chosen — one publish takes at most ${MAX_RESULTS_PER_UPLOAD}`],
+      notes: [],
+      sent: { snapshot_bytes: snapshot.length, snapshot_compressed: false, results: [], body_bytes: 0, budget_bytes: budget },
+    }
+  }
+
+  const chunks = []
+  for (let i = 0; i < ids.length; i += maxPerBatch) chunks.push(ids.slice(i, i + maxPerBatch))
+
+  const batches = []
+  const errors = []
+  const notes = []
+  const allSent = []
+  let totalBody = 0
+
+  const first = planResultsUploadFitting({ snapshot, listing, ids: chunks[0], previews, budget })
+  errors.push(...first.errors)
+  notes.push(...first.notes)
+  allSent.push(...first.sent.results)
+  totalBody += first.sent.body_bytes
+  batches.push({
+    batchIndex: 0,
+    resultsOnly: false,
+    parts: [{ name: "batch_index", value: "0" }, ...first.parts],
+    sent: first.sent,
+  })
+
+  for (let b = 1; b < chunks.length; b++) {
+    const sub = planResultsUploadFitting({ snapshot: Buffer.alloc(0), listing, ids: chunks[b], previews, budget })
+    errors.push(...sub.errors)
+    notes.push(...sub.notes)
+    allSent.push(...sub.sent.results)
+    const resultOnlyParts = sub.parts.filter((p) => p.name !== "session.jsonl" && p.name !== "session.jsonl.gz")
+    const batchBytes = resultOnlyParts.reduce((s, p) => s + p.blob.size + PART_OVERHEAD_BYTES, 0) + 128
+    totalBody += batchBytes
+    batches.push({
+      batchIndex: b,
+      resultsOnly: true,
+      parts: [{ name: "batch_index", value: String(b) }, { name: "results_only", value: "1" }, ...resultOnlyParts],
+      sent: { ...sub.sent, body_bytes: batchBytes },
+    })
+  }
+
+  return {
+    batches: errors.length === 0 ? batches : [],
+    errors,
+    notes,
+    sent: {
+      snapshot_bytes: snapshot.length,
+      snapshot_compressed: first.sent.snapshot_compressed,
+      results: allSent,
+      body_bytes: totalBody,
+      budget_bytes: budget,
+    },
+  }
 }
