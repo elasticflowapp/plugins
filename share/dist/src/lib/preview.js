@@ -77,6 +77,8 @@ export const PREVIEW = {
 export const RESULT_SANDBOX = "allow-scripts allow-pointer-lock";
 /** The wrapper page's path on the local server. `!` cannot be in a result file's name, so it never collides with one. */
 export const FRAME_PATH = "!frame.html";
+/** First-party runtime asset & opaque-origin storage shim path on the local preview server (`UFB-543`). */
+export const RUNTIME_PATH = "!result-runtime.js";
 /** The file a capture puts into the browser profile it makes, so that a later run can tell the profile is one of its own. */
 export const PROFILE_MARKER = ".ef-share-preview";
 /** The name mkdtemp gave a profile: the prefix and six letters or digits. */
@@ -168,6 +170,254 @@ export function framePage(entry, prefix = "") {
         "<style>html,body{margin:0;height:100%;background:#fff;overflow:hidden}iframe{display:block;border:0;width:100%;height:100%}</style></head>" +
         `<body><iframe src="${src}" sandbox="${RESULT_SANDBOX}" referrerpolicy="no-referrer" allow=""></iframe></body></html>`;
 }
+function encodePreviewRel(rel) {
+    return rel.split("/").map(encodeURIComponent).join("/");
+}
+function decodePreviewHtmlAttr(value) {
+    if (!value.includes("&"))
+        return value;
+    const named = { amp: "&", quot: '"', apos: "'", lt: "<", gt: ">" };
+    return value.replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z][a-zA-Z0-9]{1,30}));/g, (whole, dec, hex, name) => {
+        if (dec !== undefined || hex !== undefined) {
+            const cp = dec !== undefined ? Number(dec) : Number.parseInt(hex, 16);
+            try {
+                return String.fromCodePoint(cp);
+            }
+            catch {
+                return whole;
+            }
+        }
+        return (name ? named[name] : undefined) ?? whole;
+    });
+}
+function resolvePreviewRootRef(rawRef, knownByNfc, rootPrefix) {
+    const trimmed = rawRef.trim();
+    if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith(rootPrefix))
+        return null;
+    const qIdx = trimmed.search(/[?#]/);
+    const pathPart = qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed;
+    const suffix = qIdx >= 0 ? trimmed.slice(qIdx) : "";
+    const stripped = pathPart.replace(/^\/+/, "");
+    if (!stripped)
+        return null;
+    let decoded;
+    try {
+        decoded = decodeURIComponent(stripped);
+    }
+    catch {
+        decoded = stripped;
+    }
+    const segs = decoded.split("/");
+    if (segs.some((s) => !s || s === "." || s === ".."))
+        return null;
+    const canonical = knownByNfc.get(decoded.normalize("NFC"));
+    return canonical ? `${rootPrefix}${encodePreviewRel(canonical)}${suffix}` : null;
+}
+function rewritePreviewCss(css, knownByNfc, rootPrefix) {
+    if (knownByNfc.size === 0 || !css.includes("/"))
+        return css;
+    let out = css.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi, (whole, dq, sq, uq) => {
+        const q = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
+        const resolved = resolvePreviewRootRef(dq ?? sq ?? uq ?? "", knownByNfc, rootPrefix);
+        return resolved ? `url(${q}${resolved}${q})` : whole;
+    });
+    out = out.replace(/(@import\s+)(?:"([^"]*)"|'([^']*)')/gi, (whole, lead, dq, sq) => {
+        const q = dq !== undefined ? '"' : "'";
+        const resolved = resolvePreviewRootRef(dq ?? sq ?? "", knownByNfc, rootPrefix);
+        return resolved ? `${lead}${q}${resolved}${q}` : whole;
+    });
+    return out;
+}
+function rewritePreviewJs(js, knownByNfc, rootPrefix) {
+    if (knownByNfc.size === 0 || !js.includes("/"))
+        return js;
+    return js.replace(/(["'`])(\/(?!\/)[^"'`\r\n\\]{1,400})\1/g, (whole, q, inner) => {
+        if (q === "`" && inner.includes("${"))
+            return whole;
+        const resolved = resolvePreviewRootRef(inner, knownByNfc, rootPrefix);
+        return resolved ? `${q}${resolved}${q}` : whole;
+    });
+}
+function rewritePreviewTagAttrs(tag, attrs, knownByNfc, rootPrefix) {
+    if (!attrs || !attrs.includes("/"))
+        return attrs;
+    const lowerTag = tag.toLowerCase();
+    const allowHref = lowerTag === "link" || lowerTag === "image" || lowerTag === "use";
+    return attrs.replace(/(\b(?:src|poster|data|href|srcset|style)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi, (whole, prefix, dq, sq, uq) => {
+        const attrName = prefix.trim().replace(/\s*=$/, "").toLowerCase();
+        if (attrName === "href" && !allowHref)
+            return whole;
+        const q = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
+        const rawVal = dq ?? sq ?? uq ?? "";
+        if (attrName === "style") {
+            const dec = decodePreviewHtmlAttr(rawVal);
+            const nextCss = rewritePreviewCss(dec, knownByNfc, rootPrefix);
+            if (nextCss === dec)
+                return whole;
+            return q === "'" ? `${prefix}'${nextCss.replace(/'/g, "&#39;")}'` : `${prefix}"${nextCss.replace(/"/g, "&quot;")}"`;
+        }
+        if (attrName === "srcset") {
+            let changed = false;
+            const parts = rawVal.split(",").map((entry) => {
+                const body = entry.trim();
+                if (!body)
+                    return entry;
+                const sp = body.search(/\s/);
+                const tok = sp >= 0 ? body.slice(0, sp) : body;
+                const desc = sp >= 0 ? body.slice(sp) : "";
+                const resolved = resolvePreviewRootRef(decodePreviewHtmlAttr(tok), knownByNfc, rootPrefix);
+                if (!resolved)
+                    return entry;
+                changed = true;
+                return `${resolved}${desc}`;
+            });
+            if (!changed)
+                return whole;
+            return q ? `${prefix}${q}${parts.join(", ")}${q}` : `${prefix}"${parts.join(", ")}"`;
+        }
+        const resolved = resolvePreviewRootRef(decodePreviewHtmlAttr(rawVal), knownByNfc, rootPrefix);
+        if (!resolved)
+            return whole;
+        return q ? `${prefix}${q}${resolved}${q}` : `${prefix}${resolved}`;
+    });
+}
+function rewritePreviewHtml(html, knownByNfc, rootPrefix) {
+    if (knownByNfc.size === 0 || !html.includes("/"))
+        return html;
+    const rewriteChunk = (chunk) => chunk.includes("/")
+        ? chunk.replace(/<([A-Za-z][A-Za-z0-9:-]*)(\s[^<>]*?)?(\/?)>/g, (whole, tag, attrs, sc) => {
+            if (!attrs)
+                return whole;
+            const next = rewritePreviewTagAttrs(tag, attrs, knownByNfc, rootPrefix);
+            return next === attrs ? whole : `<${tag}${next}${sc ?? ""}>`;
+        })
+        : chunk;
+    const blockRe = /<(script|style)\b([^<>]*)>([\s\S]*?)<\/\1\s*>/gi;
+    let out = "";
+    let last = 0;
+    for (const m of html.matchAll(blockRe)) {
+        const idx = m.index ?? 0;
+        if (idx > last)
+            out += rewriteChunk(html.slice(last, idx));
+        const tag = m[1];
+        const attrs = m[2] ?? "";
+        const body = m[3] ?? "";
+        const closeTag = /<\/(?:script|style)\s*>$/i.exec(m[0])?.[0] ?? `</${tag}>`;
+        const nextAttrs = rewritePreviewTagAttrs(tag, attrs, knownByNfc, rootPrefix);
+        let nextBody = body;
+        if (tag.toLowerCase() === "style")
+            nextBody = rewritePreviewCss(body, knownByNfc, rootPrefix);
+        else if (!/(?:^|\s)src\s*=/i.test(attrs)) {
+            const tm = /(?:^|\s)type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs);
+            const mime = (tm ? (tm[1] ?? tm[2] ?? tm[3] ?? "") : "").trim().toLowerCase().split(";")[0].trim();
+            if (mime === "" || mime === "module" || mime === "text/javascript" || mime === "application/javascript") {
+                nextBody = rewritePreviewJs(body, knownByNfc, rootPrefix);
+            }
+        }
+        out += `<${tag}${nextAttrs}>${nextBody}${closeTag}`;
+        last = idx + m[0].length;
+    }
+    if (last < html.length)
+        out += rewriteChunk(html.slice(last));
+    return out;
+}
+function injectPreviewRuntime(html, runtimeSrc, runtimeAbsUrl) {
+    const safeRe = /^https?:\/\/[^\s;"'<>]+\/!result-runtime\.js$/;
+    let withCsp = html;
+    if (safeRe.test(runtimeAbsUrl)) {
+        withCsp = html.replace(/<meta\b[^>]*http-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy)[^>]*>/gi, (metaTag) => metaTag.replace(/(\bcontent\s*=\s*)(?:"([^"]*)"|'([^']*)')/i, (_m, pfx, dq, sq) => {
+            const q = dq !== undefined ? '"' : "'";
+            const raw = dq ?? sq ?? "";
+            const parts = raw.split(";").map((p) => p.trim()).filter(Boolean);
+            let hasScript = false;
+            let hasDefault = false;
+            const next = parts.map((dir) => {
+                const mm = /^([A-Za-z0-9-]+)(?:\s+([\s\S]*))?$/.exec(dir);
+                if (!mm)
+                    return dir;
+                const n = mm[1].toLowerCase();
+                const v = (mm[2] ?? "").trim();
+                if (n === "default-src")
+                    hasDefault = true;
+                if (n === "script-src" || n === "script-src-elem") {
+                    hasScript = true;
+                    const toks = v.split(/\s+/).filter(Boolean);
+                    if (toks.includes(runtimeAbsUrl))
+                        return dir;
+                    return `${mm[1]} ${toks.filter((t) => t.toLowerCase() !== "'none'").concat(runtimeAbsUrl).join(" ")}`;
+                }
+                return dir;
+            });
+            if (!hasScript && hasDefault)
+                next.push(`script-src ${runtimeAbsUrl}`);
+            return `${pfx}${q}${next.join("; ")}${q}`;
+        }));
+    }
+    if (/<script\b[^>]*!result-runtime\.js/i.test(withCsp))
+        return withCsp;
+    const tag = `<script src="${runtimeSrc}"></script>`;
+    const hm = /<head\b[^>]*>/i.exec(withCsp);
+    if (hm && hm.index !== undefined) {
+        const after = hm.index + hm[0].length;
+        const hc = withCsp.toLowerCase().indexOf("</head>", after);
+        const maxEnd = hc >= 0 ? Math.min(hc, after + 1024) : after + 1024;
+        const rawSlice = withCsp.slice(after, maxEnd);
+        const fsIdx = /<script\b/i.exec(rawSlice)?.index;
+        const headSlice = fsIdx !== undefined ? rawSlice.slice(0, fsIdx) : rawSlice;
+        const cm = /<meta\b[^>]*\bcharset\s*=\s*[^>]*>/i.exec(headSlice);
+        const at = cm && cm.index !== undefined ? after + cm.index + cm[0].length : after;
+        return withCsp.slice(0, at) + tag + withCsp.slice(at);
+    }
+    const dm = /^(\s*<!doctype[^>]*>)/i.exec(withCsp);
+    return dm ? withCsp.slice(0, dm[0].length) + tag + withCsp.slice(dm[0].length) : tag + withCsp;
+}
+function buildPreviewKnownMap(files, entry) {
+    const map = new Map();
+    for (const f of files) {
+        const k = f.rel.normalize("NFC");
+        if (k && !map.has(k))
+            map.set(k, f.rel);
+    }
+    if (entry && entry.includes("/")) {
+        const entryNfc = entry.normalize("NFC");
+        const entryDir = entryNfc.slice(0, entryNfc.lastIndexOf("/") + 1);
+        if (entryDir) {
+            for (const f of files) {
+                const nfc = f.rel.normalize("NFC");
+                if (nfc.startsWith(entryDir)) {
+                    const sub = nfc.slice(entryDir.length);
+                    if (sub && !map.has(sub))
+                        map.set(sub, f.rel);
+                }
+            }
+        }
+    }
+    return map;
+}
+function buildPreviewRuntimeJs(knownByNfc, rootPrefix) {
+    const entries = [...knownByNfc.entries()].map(([k, r]) => [k, encodePreviewRel(r)]);
+    const entriesJson = JSON.stringify(entries).replace(/<\//g, "<\\/");
+    const prefixJson = JSON.stringify(rootPrefix).replace(/<\//g, "<\\/");
+    return `(function(){if(window.__efResultRuntimeInit)return;window.__efResultRuntimeInit=true;` +
+        `function memStore(){var m=new Map(),a={get length(){return m.size},clear:function(){m.clear()},getItem:function(k){var s=String(k);return m.has(s)?m.get(s):null},key:function(i){var n=Number(i)>>>0,x=0,it=m.keys();for(var st=it.next();!st.done;st=it.next())if(x++===n)return st.value;return null},removeItem:function(k){m.delete(String(k))},setItem:function(k,v){m.set(String(k),String(v))}};return typeof Proxy==="function"?new Proxy(a,{get:function(t,p){return p in t?t[p]:typeof p==="string"&&m.has(p)?m.get(p):undefined},set:function(t,p,v){if(p in t)return false;m.set(String(p),String(v));return true},deleteProperty:function(t,p){if(p in t)return false;m.delete(String(p));return true},has:function(t,p){return p in t||(typeof p==="string"&&m.has(p))},ownKeys:function(){return Array.from(m.keys())},getOwnPropertyDescriptor:function(t,p){return typeof p==="string"&&m.has(p)?{value:m.get(p),writable:true,enumerable:true,configurable:true}:undefined}}):a}` +
+        `["localStorage","sessionStorage"].forEach(function(p){var b=false;try{void window[p]}catch(_){b=true}if(b){var s=memStore();try{Object.defineProperty(window,p,{configurable:true,enumerable:true,get:function(){return s}})}catch(_){}}});` +
+        `var entries=${entriesJson};if(entries.length<=1)return;var rootPrefix=${prefixJson},known=new Map(entries),orig="";try{if(document.currentScript&&document.currentScript.src)orig=new URL(document.currentScript.src).origin}catch(_){}var base=orig?orig+rootPrefix:rootPrefix;` +
+        `function look(p){if(!p||p.charAt(0)!=="/"||p.charAt(1)==="/"||p.indexOf(rootPrefix)===0)return null;var s=p.replace(/^\\/+/, "");if(!s)return null;var d=s;try{d=decodeURIComponent(s)}catch(_){}var g=d.split("/");for(var i=0;i<g.length;i++)if(!g[i]||g[i]==="."||g[i]==="..")return null;return known.get(d.normalize("NFC"))||null}` +
+        `function res(r){if(typeof r!=="string"||!r)return r;var s=r.trim();if(s.charAt(0)==="/"&&s.charAt(1)!=="/"){var q=s.search(/[?#]/),pp=q>=0?s.slice(0,q):s,sf=q>=0?s.slice(q):"",e=look(pp);return e?base+e+sf:r}if(orig&&(s.indexOf("http://")===0||s.indexOf("https://")===0)){try{var u=new URL(s);if(u.origin===orig&&u.pathname.indexOf(rootPrefix)!==0){var e2=look(u.pathname);if(e2)return base+e2+u.search+u.hash}}catch(_){}}return r}` +
+        `function resSet(v){if(typeof v!=="string"||v.indexOf("/")===-1)return v;var ch=false,ps=v.split(",").map(function(e){var b=e.trim();if(!b)return e;var sp=b.search(/\\s/),t=sp>=0?b.slice(0,sp):b,rs=sp>=0?b.slice(sp):"",nx=res(t);if(nx===t)return e;ch=true;return nx+rs});return ch?ps.join(", "):v}` +
+        `var setA=Element.prototype.setAttribute;function cors(el,u){if(el&&el.tagName==="IMG"&&(u.indexOf(rootPrefix)===0||(orig&&u.indexOf(orig+rootPrefix)===0))&&!el.hasAttribute("crossorigin"))try{setA.call(el,"crossorigin","anonymous")}catch(_){}}` +
+        `function patch(P,k,isSet){if(!P)return;var d=Object.getOwnPropertyDescriptor(P,k);if(!d||typeof d.set!=="function")return;Object.defineProperty(P,k,{configurable:true,enumerable:true,get:d.get,set:function(v){var s=String(v),n=isSet?resSet(s):res(s);if(!isSet)cors(this,n);return d.set.call(this,n)}})}` +
+        `patch(window.HTMLImageElement&&HTMLImageElement.prototype,"src",false);patch(window.HTMLImageElement&&HTMLImageElement.prototype,"srcset",true);patch(window.HTMLScriptElement&&HTMLScriptElement.prototype,"src",false);patch(window.HTMLLinkElement&&HTMLLinkElement.prototype,"href",false);patch(window.HTMLMediaElement&&HTMLMediaElement.prototype,"src",false);patch(window.HTMLSourceElement&&HTMLSourceElement.prototype,"src",false);patch(window.HTMLSourceElement&&HTMLSourceElement.prototype,"srcset",true);patch(window.HTMLVideoElement&&HTMLVideoElement.prototype,"poster",false);patch(window.HTMLObjectElement&&HTMLObjectElement.prototype,"data",false);` +
+        `Element.prototype.setAttribute=function(n,v){var l=String(n).toLowerCase(),s=String(v);if(l==="src"||l==="poster"||l==="data"){var nx=res(s);if(l==="src")cors(this,nx);return setA.call(this,n,nx)}if(l==="href"&&(this.tagName==="LINK"||this.tagName==="IMAGE"||this.tagName==="USE"||this.tagName==="image"||this.tagName==="use"))return setA.call(this,n,res(s));if(l==="srcset")return setA.call(this,n,resSet(s));return setA.call(this,n,v)};` +
+        `if(typeof window.Audio==="function"&&typeof Proxy==="function"){var OA=window.Audio;window.Audio=new Proxy(OA,{construct:function(T,a){if(a.length>0&&typeof a[0]==="string")a=[res(a[0])].concat(a.slice(1));return Reflect.construct(T,a)},apply:function(T,_,a){if(a.length>0&&typeof a[0]==="string")a=[res(a[0])].concat(a.slice(1));return Reflect.construct(T,a)}})}` +
+        `if(typeof window.Request==="function"&&typeof Proxy==="function"){var OR=window.Request;window.Request=new Proxy(OR,{construct:function(T,a,nT){if(a.length>0){if(typeof a[0]==="string")a=[res(a[0])].concat(a.slice(1));else if(typeof URL==="function"&&a[0]instanceof URL)a=[res(a[0].href)].concat(a.slice(1))}return Reflect.construct(T,a,nT)}})}` +
+        `if(typeof window.fetch==="function"){var of=window.fetch;window.fetch=function(i,init){if(typeof i==="string")i=res(i);else if(typeof URL==="function"&&i instanceof URL)i=res(i.href);else if(typeof Request==="function"&&i instanceof Request){var nu=res(i.url);if(nu!==i.url)i=new Request(nu,i)}return of.call(this,i,init)}}` +
+        `if(window.XMLHttpRequest&&XMLHttpRequest.prototype){var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);if(typeof u==="string")a[1]=res(u);else if(typeof URL==="function"&&u instanceof URL)a[1]=res(u.href);return oo.apply(this,a)}}` +
+        `if(typeof window.FontFace==="function"&&typeof Proxy==="function"){var OF=window.FontFace;window.FontFace=new Proxy(OF,{construct:function(T,a,nT){if(a.length>1&&typeof a[1]==="string"&&a[1].indexOf("/")!==-1){var rw=a[1].replace(/url\\(\\s*(?:"([^"]*)"|'([^']*)'|([^)"'\\s]+))\\s*\\)/gi,function(w,dq,sq,uq){var q=dq!==undefined?'"':sq!==undefined?"'":"",r=dq!==undefined?dq:sq!==undefined?sq:(uq||""),n=res(r);return n===r?w:"url("+q+n+q+")"});a=[a[0],rw].concat(a.slice(2))}return Reflect.construct(T,a,nT)}})}` +
+        `function fixN(nd){if(!nd||nd.nodeType!==1)return;var ck=function(el){var as=["src","poster","data","srcset","href"];for(var i=0;i<as.length;i++){var a=as[i];if(!el.hasAttribute(a))continue;if(a==="href"&&el.tagName!=="LINK"&&el.tagName!=="IMAGE"&&el.tagName!=="USE"&&el.tagName!=="image"&&el.tagName!=="use")continue;var c=el.getAttribute(a);if(!c||c.indexOf("/")===-1)continue;var nx=a==="srcset"?resSet(c):res(c);if(nx!==c){if(a==="src")cors(el,nx);setA.call(el,a,nx)}}};ck(nd);if(nd.querySelectorAll){var ls=nd.querySelectorAll("[src],[poster],[data],[srcset],link[href],image[href],use[href]");for(var j=0;j<ls.length;j++)ck(ls[j])}}` +
+        `if(typeof MutationObserver==="function"&&document.documentElement){new MutationObserver(function(rs){for(var i=0;i<rs.length;i++){var ad=rs[i].addedNodes;for(var j=0;j<ad.length;j++)fixN(ad[j])}}).observe(document.documentElement,{childList:true,subtree:true})}` +
+        `})();`;
+}
 /**
  * Serve exactly `files` on a loopback port, as the site will serve them, under
  * a token of this server's own: `<origin>/<token>/<file>`. A request for
@@ -179,7 +429,9 @@ export function framePage(entry, prefix = "") {
  */
 export async function serveResultFiles(files, remoteHosts, entry) {
     const byRel = new Map(files.map((f) => [f.rel.normalize("NFC"), f]));
+    const knownByNfc = buildPreviewKnownMap(files, entry);
     const token = crypto.randomBytes(16).toString("hex");
+    const rootPrefix = `/${token}/`;
     let origin = "";
     const notFound = (res) => { res.writeHead(404, { "Content-Type": "text/plain" }); res.end("Not found"); };
     const server = http.createServer((req, res) => {
@@ -212,6 +464,18 @@ export async function serveResultFiles(files, remoteHosts, entry) {
             res.end(req.method === "HEAD" ? undefined : framePage(entry, `/${token}`));
             return;
         }
+        if (entry !== undefined && (rel === RUNTIME_PATH || rel.endsWith(`/${RUNTIME_PATH}`))) {
+            res.writeHead(200, {
+                "Content-Type": "text/javascript; charset=utf-8",
+                "Content-Security-Policy": previewPolicy(origin, remoteHosts),
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "no-store",
+            });
+            res.end(req.method === "HEAD" ? undefined : buildPreviewRuntimeJs(knownByNfc, rootPrefix));
+            return;
+        }
         const file = byRel.get(rel);
         if (!file) {
             notFound(res);
@@ -230,7 +494,29 @@ export async function serveResultFiles(files, remoteHosts, entry) {
             notFound(res);
             return;
         }
-        const mime = RESULT_MIME[path.extname(rel).toLowerCase()] ?? "application/octet-stream";
+        const extLower = path.extname(rel).toLowerCase();
+        const mime = RESULT_MIME[extLower] ?? "application/octet-stream";
+        let outBody = data;
+        if (extLower === ".html" || extLower === ".htm") {
+            let html = knownByNfc.size > 1 ? rewritePreviewHtml(data.toString("utf-8"), knownByNfc, rootPrefix) : data.toString("utf-8");
+            if (entry !== undefined && req.headers["sec-fetch-dest"] === "iframe") {
+                const dirPrefix = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/") + 1) : "";
+                html = injectPreviewRuntime(html, `./${RUNTIME_PATH}`, `${origin}/${token}/${dirPrefix}${RUNTIME_PATH}`);
+            }
+            outBody = Buffer.from(html, "utf-8");
+        }
+        else if (knownByNfc.size > 1 && extLower === ".css") {
+            const cssText = data.toString("utf-8");
+            const nextCss = rewritePreviewCss(cssText, knownByNfc, rootPrefix);
+            if (nextCss !== cssText)
+                outBody = Buffer.from(nextCss, "utf-8");
+        }
+        else if (knownByNfc.size > 1 && (extLower === ".js" || extLower === ".mjs")) {
+            const jsText = data.toString("utf-8");
+            const nextJs = rewritePreviewJs(jsText, knownByNfc, rootPrefix);
+            if (nextJs !== jsText)
+                outBody = Buffer.from(nextJs, "utf-8");
+        }
         res.writeHead(200, {
             "Content-Type": /^text\/|javascript|json/.test(mime) ? `${mime}; charset=utf-8` : mime,
             "Content-Security-Policy": previewPolicy(origin, remoteHosts),
@@ -239,7 +525,7 @@ export async function serveResultFiles(files, remoteHosts, entry) {
             "Access-Control-Allow-Origin": "*",
             "Cache-Control": "no-store",
         });
-        res.end(req.method === "HEAD" ? undefined : data);
+        res.end(req.method === "HEAD" ? undefined : outBody);
     });
     await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
     const address = server.address();

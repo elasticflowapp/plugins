@@ -29,10 +29,12 @@ export const RESULT_LIMITS = {
     maxAssets: 80,
     maxDepth: 3,
     /** pages the session touched that are listed; a page the person named is always listed on top of these */
-    maxCandidates: 12,
+    maxCandidates: 2000,
 };
-/** Asset types a page can load. Anything else a reference points at stays on disk. */
-const ASSET_EXT = new Set(Object.keys(RESULT_MIME).filter((ext) => !ENTRY_EXT.has(ext)));
+/** HTML pages whose sub-resources are crawled; standalone deliverables may also be CSV/TSV/PDF/MD/images. */
+const HTML_EXT = new Set([".html", ".htm"]);
+/** Asset types an HTML page can load. Anything else a reference points at stays on disk. */
+const ASSET_EXT = new Set(Object.keys(RESULT_MIME).filter((ext) => !HTML_EXT.has(ext)));
 const WRITE_TOOLS = new Set(["Write", "write_file"]);
 const EDIT_TOOLS = new Set(["Edit", "MultiEdit", "edit_file", "apply_patch"]);
 const SHELL_TOOLS = new Set(["Bash", "exec_command", "run_command", "shell", "shell_command", "local_shell", "container.exec"]);
@@ -40,7 +42,12 @@ const BROWSER_TOOL = /(?:chrome|playwright|devtools|browser)/i;
 const TEMPLATE_PATH_RE = /(^|\/)(template|skeleton|boilerplate)[^/]*\.html?$/i;
 const BUILD_PLACEHOLDER_RE = /\/\*__[A-Z0-9_]+__\*\//;
 const MUSTACHE_PLACEHOLDER_RE = /\{\{[^}]{1,80}\}\}/;
-const SKIP_WALK_DIRS = new Set(["node_modules", "dist", "build", ".next", "coverage", "__pycache__", "vendor"]);
+const SKIP_WALK_DIRS = new Set(["node_modules", ".next", "coverage", "__pycache__", "vendor", "dist-publish"]);
+const COMPILED_BUILD_DIRS = ["dist", "build", "out"];
+const UNCOMPILED_SCRIPT_EXT_RE = /\.(?:tsx?|jsx|vue|svelte)$/i;
+const BARE_ESM_IMPORT_RE = /(?:^|[\r\n;])\s*import\s+(?:[\w*{}\s,$\r\n]{1,400}?\bfrom\s+)?["'](?![./]|https?:|data:|blob:)(?:@[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)(?:\/[^"'\r\n]*)?["']/;
+const BARE_DYNAMIC_IMPORT_RE = /\bimport\(\s*["'](?![./]|https?:|data:|blob:)(?:@[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*)(?:\/[^"'\r\n]*)?["']\s*\)/;
+const BUNDLER_STYLE_IMPORT_RE = /(?:^|[\r\n;])\s*import\s+["'][^"'\r\n]+\.(?:css|scss|sass|less)(?:\?[^"'\r\n]*)?["']\s*(?:;|$|\r|\n)/;
 const MAX_WALK_DEPTH = 4;
 const MAX_WALK_ENTRIES = 2000;
 function isEntry(p) { return ENTRY_EXT.has(path.extname(p).toLowerCase()); }
@@ -229,13 +236,16 @@ export function collectTouchedPages(jsonl, bySubagent = false, into = new Map(),
                         addTouch(into, abs, "browser", ts, bySubagent);
                     }
                     else if ((u.protocol === "http:" || u.protocol === "https:") && (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1")) {
-                        let rel;
+                        let decodedPath;
                         try {
-                            rel = decodeURIComponent(u.pathname).replace(/^\/+/, "");
+                            decodedPath = decodeURIComponent(u.pathname);
                         }
                         catch {
                             continue;
                         }
+                        let rel = decodedPath.replace(/^\/+/, "");
+                        if (!rel || decodedPath.endsWith("/"))
+                            rel = `${rel}index.html`;
                         if (!rel || !isEntry(rel))
                             continue;
                         if (ctx) {
@@ -321,9 +331,9 @@ export function nameCollides(taken, key) {
     return false;
 }
 function isExecutableScriptTag(attrs) {
-    if (/\bsrc\s*=/i.test(attrs))
+    if (/(?:^|\s)src\s*=/i.test(attrs))
         return false;
-    const tm = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs);
+    const tm = /(?:^|\s)type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs);
     if (!tm)
         return true;
     const raw = (tm[1] ?? tm[2] ?? tm[3] ?? "").trim().toLowerCase();
@@ -334,10 +344,10 @@ function refsInHtml(html) {
     const out = [];
     const attr = (v) => decodeEntities(v ?? "");
     // src / poster / data on any element; href only on <link> (an <a href> is navigation, not a dependency)
-    for (const m of html.matchAll(/\b(?:src|poster|data)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi))
-        out.push(attr(m[1] ?? m[2]));
-    for (const m of html.matchAll(/<link\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/gi))
-        out.push(attr(m[1] ?? m[2]));
+    for (const m of html.matchAll(/\b(?:src|poster|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi))
+        out.push(attr(m[1] ?? m[2] ?? m[3]));
+    for (const m of html.matchAll(/<link\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi))
+        out.push(attr(m[1] ?? m[2] ?? m[3]));
     for (const m of html.matchAll(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
         for (const cand of attr(m[1] ?? m[2]).split(","))
             out.push(cand.trim().split(/\s+/)[0] ?? "");
@@ -371,6 +381,217 @@ function refsInJs(js) {
             out.push(m[2]);
     }
     return out;
+}
+/**
+ * Dynamic asset folder prefixes concatenated or interpolated in JS
+ * (e.g. `'/textures/' + name + '.jpg'` or `` `/textures/${name}.jpg` ``).
+ * Requires at least one named folder segment so bare `'/'` or `'./'` never sweeps root.
+ */
+function dynamicAssetDirsInJs(js) {
+    const dirs = new Set();
+    for (const m of js.matchAll(/`((?:\.{0,2}\/)?(?!\/)[\w@%+~.\-]{1,80}(?:\/[\w@%+~.\-]{1,80}){0,8}\/)\$\{[^`\r\n]{1,120}\}/g)) {
+        dirs.add(m[1]);
+    }
+    for (const m of js.matchAll(/(["'`])((?:\.{0,2}\/)?(?!\/)[\w@%+~.\-]{1,80}(?:\/[\w@%+~.\-]{1,80}){0,8}\/)\1\s*\+/g)) {
+        dirs.add(m[2]);
+    }
+    return [...dirs];
+}
+function expandDynamicAssetDir(root, fromFile, dirRef, limit) {
+    if (limit <= 0)
+        return [];
+    let decodedDir;
+    try {
+        decodedDir = decodeURIComponent(dirRef);
+    }
+    catch {
+        decodedDir = dirRef;
+    }
+    const candidates = decodedDir.startsWith("/")
+        ? [path.resolve(root, decodedDir.replace(/^\/+/, ""))]
+        : !decodedDir.startsWith("./") && !decodedDir.startsWith("../") && path.dirname(fromFile) !== root
+            ? [path.resolve(path.dirname(fromFile), decodedDir), path.resolve(root, decodedDir)]
+            : [path.resolve(path.dirname(fromFile), decodedDir)];
+    let dirReal = null;
+    for (const target of candidates) {
+        if (!inside(root, target))
+            continue;
+        try {
+            const candidateReal = fs.realpathSync(target);
+            if (inside(root, candidateReal) && fs.statSync(candidateReal).isDirectory()) {
+                dirReal = candidateReal;
+                break;
+            }
+        }
+        catch {
+            // try next candidate
+        }
+    }
+    if (!dirReal)
+        return [];
+    const found = [];
+    const stack = [{ dir: dirReal, depth: 0 }];
+    while (stack.length > 0 && found.length < limit) {
+        const cur = stack.pop();
+        let entries;
+        try {
+            entries = fs.readdirSync(cur.dir, { withFileTypes: true });
+        }
+        catch {
+            continue;
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const d of entries) {
+            if (found.length >= limit)
+                break;
+            if (d.name.startsWith(".") || d.isSymbolicLink())
+                continue;
+            const full = path.join(cur.dir, d.name);
+            if (d.isDirectory()) {
+                if (cur.depth + 1 < 3 && d.name !== "node_modules")
+                    stack.push({ dir: full, depth: cur.depth + 1 });
+                continue;
+            }
+            if (!d.isFile())
+                continue;
+            if (!ASSET_EXT.has(path.extname(d.name).toLowerCase()))
+                continue;
+            const relToRoot = path.relative(root, full).split(path.sep).join("/");
+            if (relToRoot && !relToRoot.startsWith(".."))
+                found.push(`/${relToRoot}`);
+        }
+    }
+    return found;
+}
+function stripJsCommentsForImportScan(src) {
+    return src.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^\s*\/\/.*$/gm, "");
+}
+/**
+ * Detects an unbuilt bundler source HTML page (e.g. a Vite root `index.html`
+ * whose `<script type="module" src="/src/main.js">` imports bare npm packages
+ * without an `<script type="importmap">` or imports `.css` directly in JS, or
+ * points at `.ts`/`.tsx`/`.jsx`/`.vue`/`.svelte`).
+ */
+export function detectUnbuiltBundlerSource(entryReal, htmlText) {
+    const hasImportMap = /<script\b[^>]*\btype\s*=\s*(?:"\s*importmap\s*"|'\s*importmap\s*'|importmap\b)/i.test(htmlText);
+    const root = path.dirname(entryReal);
+    for (const m of htmlText.matchAll(/<script\b([^>]*)>/gi)) {
+        const attrs = m[1] ?? "";
+        const sm = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs);
+        if (!sm)
+            continue;
+        const rawSrc = decodeEntities(sm[1] ?? sm[2] ?? sm[3] ?? "").trim();
+        if (!rawSrc || NOT_A_FILE.test(rawSrc) || REMOTE.test(rawSrc))
+            continue;
+        const clean = rawSrc.split(/[?#]/)[0];
+        if (!clean)
+            continue;
+        if (UNCOMPILED_SCRIPT_EXT_RE.test(clean))
+            return { unbuilt: true, scriptRef: rawSrc };
+        if (hasImportMap)
+            continue;
+        let decoded;
+        try {
+            decoded = decodeURIComponent(clean);
+        }
+        catch {
+            decoded = clean;
+        }
+        const target = decoded.startsWith("/")
+            ? path.resolve(root, decoded.replace(/^\/+/, ""))
+            : path.resolve(root, decoded);
+        if (!inside(root, target))
+            continue;
+        let scriptReal;
+        try {
+            scriptReal = fs.realpathSync(target);
+            if (!inside(root, scriptReal) || !fs.statSync(scriptReal).isFile())
+                continue;
+        }
+        catch {
+            continue;
+        }
+        const ext = path.extname(scriptReal).toLowerCase();
+        if (ext !== ".js" && ext !== ".mjs")
+            continue;
+        let sample;
+        try {
+            const fd = fs.openSync(scriptReal, "r");
+            try {
+                const buf = Buffer.alloc(65536);
+                const n = fs.readSync(fd, buf, 0, buf.length, 0);
+                sample = stripJsCommentsForImportScan(buf.subarray(0, n).toString("utf-8"));
+            }
+            finally {
+                fs.closeSync(fd);
+            }
+        }
+        catch {
+            continue;
+        }
+        if (BARE_ESM_IMPORT_RE.test(sample) ||
+            BARE_DYNAMIC_IMPORT_RE.test(sample) ||
+            BUNDLER_STYLE_IMPORT_RE.test(sample)) {
+            return { unbuilt: true, scriptRef: rawSrc };
+        }
+    }
+    return { unbuilt: false, scriptRef: null };
+}
+/**
+ * When `srcHtmlReal` is an unbuilt bundler source HTML (`<project>/index.html`),
+ * returns its fresh compiled build output (`<project>/{dist,build,out}/index.html`)
+ * if one exists on disk as a regular non-symlink file; otherwise null.
+ */
+function findCompiledBuildOutput(srcHtmlReal) {
+    let srcStat;
+    try {
+        srcStat = fs.statSync(srcHtmlReal);
+        if (!srcStat.isFile())
+            return null;
+    }
+    catch {
+        return null;
+    }
+    if (srcStat.size > 512 * 1024)
+        return null;
+    const srcBytes = readBytes(srcHtmlReal);
+    if (!srcBytes)
+        return null;
+    const check = detectUnbuiltBundlerSource(srcHtmlReal, srcBytes.toString("utf-8"));
+    if (!check.unbuilt)
+        return null;
+    const dir = path.dirname(srcHtmlReal);
+    const baseName = path.basename(srcHtmlReal);
+    for (const buildDir of COMPILED_BUILD_DIRS) {
+        const candidate = path.join(dir, buildDir, baseName);
+        let lst;
+        try {
+            lst = fs.lstatSync(candidate);
+            if (!lst.isFile() || lst.isSymbolicLink())
+                continue;
+        }
+        catch {
+            continue;
+        }
+        if (lst.mtimeMs < srcStat.mtimeMs - 5_000)
+            continue;
+        let outReal;
+        try {
+            outReal = fs.realpathSync(candidate);
+            if (!inside(dir, outReal))
+                continue;
+        }
+        catch {
+            continue;
+        }
+        const outBytes = readBytes(outReal);
+        if (!outBytes)
+            continue;
+        if (detectUnbuiltBundlerSource(outReal, outBytes.toString("utf-8")).unbuilt)
+            continue;
+        return { path: outReal, mtimeIso: new Date(lst.mtimeMs).toISOString() };
+    }
+    return null;
 }
 function inside(root, p) {
     const rel = path.relative(root, p);
@@ -420,14 +641,53 @@ export function describeResult(entryPath) {
     let total = entryData.length;
     const nameKey = (rel) => rel.normalize("NFC").toLowerCase();
     const taken = new Set([nameKey(path.basename(entryPath))]);
+    const entryExt = path.extname(entryPath).toLowerCase();
+    const isHtmlEntry = HTML_EXT.has(entryExt);
+    if (!isHtmlEntry) {
+        return {
+            bytes: entryData.length,
+            sha256: sha256Hex(entryData),
+            isTemplateHint: false,
+            assets: [],
+            skipped: [],
+            remote_hosts: [],
+            total_bytes: entryData.length,
+            blocked: null,
+        };
+    }
     const entryText = entryData.toString("utf-8");
-    const isTemplateHint = detectTemplateHint(entryPath, entryText, entryData.length);
+    const bundlerSource = detectUnbuiltBundlerSource(entryReal, entryText);
+    const isTemplateHint = bundlerSource.unbuilt || detectTemplateHint(entryPath, entryText, entryData.length);
+    if (bundlerSource.unbuilt) {
+        const safeScriptRef = String(bundlerSource.scriptRef ?? "")
+            .slice(0, 120)
+            .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "?");
+        return {
+            bytes: entryData.length,
+            sha256: sha256Hex(entryData),
+            isTemplateHint: true,
+            assets: [],
+            skipped: [],
+            remote_hosts: [],
+            total_bytes: entryData.length,
+            blocked: `unbuilt bundler source page (${safeScriptRef} imports unbundled packages or stylesheets) — build the project first and publish the compiled HTML (for example dist/${path.basename(entryPath)})`,
+        };
+    }
     const queue = [{ file: entryReal, depth: 0, text: entryText }];
     const visited = new Set([entryReal]);
     while (queue.length > 0) {
         const { file, depth, text } = queue.shift();
         const ext = path.extname(file).toLowerCase();
-        const refs = ENTRY_EXT.has(ext) ? refsInHtml(text) : ext === ".css" ? refsInCss(text) : (ext === ".js" || ext === ".mjs") ? refsInJs(text) : [];
+        const refs = HTML_EXT.has(ext)
+            ? refsInHtml(text)
+            : ext === ".css"
+                ? refsInCss(text)
+                : (ext === ".js" || ext === ".mjs")
+                    ? [
+                        ...refsInJs(text),
+                        ...dynamicAssetDirsInJs(text).flatMap((dirRef) => expandDynamicAssetDir(root, file, dirRef, L.maxAssets - assets.size + 4)),
+                    ]
+                    : [];
         for (const raw of refs) {
             const ref = raw.trim();
             if (!ref || NOT_A_FILE.test(ref))
@@ -449,18 +709,52 @@ export function describeResult(entryPath) {
             catch {
                 decoded = clean;
             }
-            if (decoded.startsWith("/") || /^[A-Za-z]:[\\/]/.test(decoded)) {
+            if (/^[A-Za-z]:[\\/]/.test(decoded)) {
                 skipped.set(ref, "absolute path — only files beside the page are published");
                 continue;
             }
-            const target = path.resolve(path.dirname(file), decoded);
-            let real;
+            const isRootRelative = decoded.startsWith("/");
+            let target;
+            if (isRootRelative) {
+                const relFromRoot = decoded.replace(/^\/+/, "");
+                target = path.resolve(root, relFromRoot);
+                if (!relFromRoot || !inside(root, target)) {
+                    skipped.set(ref, "absolute path — only files beside the page are published");
+                    continue;
+                }
+            }
+            else {
+                target = path.resolve(path.dirname(file), decoded);
+            }
+            let real = null;
             try {
                 real = fs.realpathSync(target);
             }
             catch {
-                const entity = UNDECODED_ENTITY.exec(ref);
-                skipped.set(ref, entity ? `not found on disk as written — "${entity[0]}" is an HTML entity this tool does not decode; write the character itself` : "not found on disk");
+                if (!isRootRelative &&
+                    (ext === ".js" || ext === ".mjs") &&
+                    !decoded.startsWith("./") &&
+                    !decoded.startsWith("../") &&
+                    path.dirname(file) !== root) {
+                    const docRelTarget = path.resolve(root, decoded);
+                    if (inside(root, docRelTarget)) {
+                        try {
+                            real = fs.realpathSync(docRelTarget);
+                        }
+                        catch {
+                            real = null;
+                        }
+                    }
+                }
+            }
+            if (real === null) {
+                if (isRootRelative) {
+                    skipped.set(ref, "absolute path — only files beside the page are published");
+                }
+                else {
+                    const entity = UNDECODED_ENTITY.exec(ref);
+                    skipped.set(ref, entity ? `not found on disk as written — "${entity[0]}" is an HTML entity this tool does not decode; write the character itself` : "not found on disk");
+                }
                 continue;
             }
             if (visited.has(real))
@@ -599,7 +893,7 @@ function walkWorkspaceDeliverables(roots, minTsMs, maxTsMs, into) {
                 }
                 continue;
             }
-            if (!d.isFile() || !isEntry(d.name))
+            if (!d.isFile() || !HTML_EXT.has(path.extname(d.name).toLowerCase()))
                 continue;
             let st;
             try {
@@ -698,6 +992,34 @@ export function findResultCandidates(transcripts, extraPaths = [], notes = [], o
                 existing.bySubagent = false;
         }
     }
+    // Promote unbuilt bundler source HTML pages (`<project>/index.html`) to their
+    // fresh compiled build (`<project>/{dist,build,out}/index.html`) when present.
+    for (const [key, t] of [...deduped.entries()]) {
+        if (!HTML_EXT.has(path.extname(key).toLowerCase()))
+            continue;
+        const compiled = findCompiledBuildOutput(key);
+        if (!compiled)
+            continue;
+        if (walkRoots.length > 0 && !walkRoots.some((r) => inside(r, compiled.path)))
+            continue;
+        const nextLast = t.last && t.last > compiled.mtimeIso ? t.last : compiled.mtimeIso;
+        const prevCompiled = deduped.get(compiled.path);
+        if (!prevCompiled) {
+            deduped.set(compiled.path, { ...t, path: compiled.path, bashBuilt: true, last: nextLast });
+        }
+        else {
+            prevCompiled.writes += t.writes;
+            prevCompiled.edits += t.edits;
+            prevCompiled.sent = prevCompiled.sent || t.sent;
+            prevCompiled.browserOpened = prevCompiled.browserOpened || t.browserOpened;
+            prevCompiled.bashBuilt = true;
+            if (nextLast && (prevCompiled.last === null || nextLast > prevCompiled.last))
+                prevCompiled.last = nextLast;
+            if (!t.bySubagent)
+                prevCompiled.bySubagent = false;
+        }
+        deduped.delete(key);
+    }
     // A page the person named is why they re-ran prepare: it is listed whatever
     // else there is, and a path that does not lead to a file is said out loud.
     const named = [];
@@ -725,9 +1047,10 @@ export function findResultCandidates(transcripts, extraPaths = [], notes = [], o
         Number(b.touch.sent) - Number(a.touch.sent) ||
         Number(b.touch.browserOpened) - Number(a.touch.browserOpened) ||
         a.touch.path.localeCompare(b.touch.path));
-    const listed = restWithDesc.slice(0, RESULT_LIMITS.maxCandidates);
+    const cap = typeof opts.maxCandidates === "number" && opts.maxCandidates > 0 ? opts.maxCandidates : RESULT_LIMITS.maxCandidates;
+    const listed = restWithDesc.slice(0, cap);
     if (restWithDesc.length > listed.length) {
-        notes.push(`${restWithDesc.length - listed.length} more page(s) the session touched are not listed (the ${RESULT_LIMITS.maxCandidates} most recent are) — name one with --result "<path>" to list it`);
+        notes.push(`${restWithDesc.length - listed.length} more page(s) the session touched are not listed (the ${cap} most recent are) — name one with --result "<path>" to list it`);
     }
     const all = [
         ...named.map((touch) => ({ touch, described: describeResult(touch.path), isNamed: true })),

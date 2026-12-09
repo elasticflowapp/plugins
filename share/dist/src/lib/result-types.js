@@ -18,6 +18,9 @@ export const RESULT_MIME = {
     ".html": "text/html", ".htm": "text/html", ".js": "text/javascript", ".mjs": "text/javascript",
     ".css": "text/css", ".json": "application/json", ".txt": "text/plain", ".csv": "text/csv",
     ".tsv": "text/tab-separated-values", ".md": "text/markdown",
+    ".pdf": "application/pdf",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
     ".webp": "image/webp", ".avif": "image/avif", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".bmp": "image/bmp",
     ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf", ".otf": "font/otf",
@@ -27,8 +30,14 @@ export const RESULT_MIME = {
     ".obj": "text/plain", ".mtl": "text/plain", ".hdr": "application/octet-stream",
     ".ktx2": "image/ktx2", ".wasm": "application/wasm",
 };
-/** A result's entry page. */
-export const ENTRY_EXT = new Set([".html", ".htm"]);
+/** Playable standalone deliverable entry extensions (FR-083 D14(a), synced with staged-upload.ts). */
+export const ENTRY_EXT = new Set([
+    ".html", ".htm",
+    ".csv", ".tsv",
+    ".pdf",
+    ".md",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".bmp",
+]);
 export function mimeFor(file) {
     return RESULT_MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream";
 }
@@ -60,9 +69,10 @@ export function unpublishablePath(rel) {
         return `${ext || "extensionless"} files are not published`;
     return null;
 }
-/** Why `name` cannot be a result's entry page — or null when it can. */
+/** Why `name` cannot be a result's entry file — or null when it can. */
 export function unpublishableEntry(name) {
-    if (!ENTRY_EXT.has(path.extname(name).toLowerCase()))
-        return "only an .html page can be published as a result";
+    if (!ENTRY_EXT.has(path.extname(name).toLowerCase())) {
+        return "only a playable deliverable (.html, .csv, .tsv, .pdf, .md, or image) can be published as a result";
+    }
     return unpublishablePath(name);
 }

@@ -55,15 +55,41 @@ import { PREVIEW, captureResultPreview, pngSize, previewsOff } from "./preview.j
 export { PLAIN_TRANSCRIPT_MAX } from "./limits.js";
 export { mimeFor } from "./result-types.js";
 export { isAllowedUploadUrl } from "./upload-url.js";
-/** Results one upload may carry (the server's limit: viewer/lib/uploads/staged-upload.ts UPLOAD_LIMITS.results). */
-export const MAX_RESULTS_PER_UPLOAD = 12;
+/** Results one publish may carry (the server's limit: viewer/lib/uploads/staged-upload.ts UPLOAD_LIMITS.results). */
+export const MAX_RESULTS_PER_UPLOAD = 2000;
+/** Maximum deliverables packed into a single HTTP multipart batch before splitting into append batches (FR-083 BT-07). */
+export const MAX_RESULTS_PER_HTTP_BATCH = 40;
+const HTML_PREVIEW_EXT = new Set([".html", ".htm"]);
 export function parseResultSelection(raw) {
     if (!raw || raw === "none")
         return [];
-    const ids = raw.split(",").map((s) => s.trim()).filter(Boolean).map(Number);
-    if (ids.length === 0 || ids.some((n) => !Number.isInteger(n) || n < 1))
+    const tokens = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    if (tokens.length === 0) {
         throw new Error(`--results takes "none" or a comma-separated list of result ids, got "${raw}"`);
-    return [...new Set(ids)];
+    }
+    const out = [];
+    for (const tok of tokens) {
+        const range = /^(\d{1,5})-(\d{1,5})$/.exec(tok);
+        if (range) {
+            const start = Number(range[1]);
+            const end = Number(range[2]);
+            if (start < 1 || end < start || end > 99999 || end - start + 1 > MAX_RESULTS_PER_UPLOAD) {
+                throw new Error(`--results takes "none" or a comma-separated list of result ids, got "${raw}"`);
+            }
+            for (let id = start; id <= end; id++)
+                out.push(id);
+            continue;
+        }
+        if (!/^\d{1,5}$/.test(tok)) {
+            throw new Error(`--results takes "none" or a comma-separated list of result ids, got "${raw}"`);
+        }
+        const n = Number(tok);
+        if (!Number.isInteger(n) || n < 1 || n > 99999) {
+            throw new Error(`--results takes "none" or a comma-separated list of result ids, got "${raw}"`);
+        }
+        out.push(n);
+    }
+    return [...new Set(out)];
 }
 function jsonPart(value) {
     return new Blob([JSON.stringify(value)], { type: "application/json" });
@@ -467,7 +493,11 @@ export async function takeResultPreviews(dir, resultIds, capture = captureResult
     // the picture is uploaded, so a page that loads a file the result may not carry is not photographed.
     const wanted = resultIds
         .map((id) => all.find((c) => c && typeof c === "object" && c.id === id))
-        .filter((r) => !!r && !r.blocked && typeof r.entry === "string" && !unpublishableEntry(r.entry))
+        .filter((r) => !!r &&
+        !r.blocked &&
+        typeof r.entry === "string" &&
+        HTML_PREVIEW_EXT.has(path.extname(r.entry).toLowerCase()) &&
+        !unpublishableEntry(r.entry))
         .map((r) => ({ r, listed: resultFiles(r) }))
         .filter((w) => w.listed.problem === null);
     if (wanted.length === 0)
@@ -509,6 +539,117 @@ export async function takeResultPreviews(dir, resultIds, capture = captureResult
     }
     return { previews, notes };
 }
+/**
+ * Builds an append-only result batch FormData (`batch_index > 0`, `results_only = "1"`)
+ * for multi-batch high-scale publishing (`FR-083 BT-07`, up to 2,000 deliverables).
+ */
+export function buildResultsAppendBatchPlan(dir, resultIds, batchIndex, opts = {}) {
+    const errors = [];
+    const notes = [];
+    const budget = opts.budgetBytes ?? uploadBudget();
+    const at = layout(dir);
+    const parts = [];
+    const add = (name, blob, filename) => parts.push({ name, blob, filename });
+    const sentResults = [];
+    const all = readResults(at.results);
+    if (all === null) {
+        errors.push(`--results: ${RESULTS_NOT_LIST}`);
+    }
+    else {
+        const out = [];
+        for (const id of resultIds) {
+            const r = all.find((c) => c && typeof c === "object" && c.id === id);
+            if (!r) {
+                errors.push(`--results: there is no result ${id} (see results in the prepare output)`);
+                continue;
+            }
+            if (r.blocked) {
+                errors.push(`--results: result ${id} (${r.entry}) cannot be published: ${r.blocked}`);
+                continue;
+            }
+            const entryProblem = typeof r.entry === "string" ? unpublishableEntry(r.entry) : "the list of results is not prepare's";
+            if (entryProblem) {
+                errors.push(`--results: result ${id} (${r.entry}) cannot be published: ${entryProblem}`);
+                continue;
+            }
+            const files = [];
+            const staged = [];
+            let bytes = 0;
+            const listed = resultFiles(r);
+            let problem = listed.problem;
+            for (const f of listed.files) {
+                let buf;
+                try {
+                    buf = fs.readFileSync(f.abs);
+                }
+                catch (e) {
+                    problem = `${f.rel} could not be read: ${e.message}`;
+                    break;
+                }
+                const digest = crypto.createHash("sha256").update(buf).digest("hex");
+                if (buf.length !== f.bytes || digest !== f.sha256) {
+                    problem = `${f.rel} changed since the results were listed`;
+                    break;
+                }
+                const part = `result.${id}.${files.length}`;
+                staged.push({ part, blob: new Blob([buf], { type: mimeFor(f.rel) }), filename: path.basename(f.rel) });
+                files.push({ part, rel: f.rel, bytes: buf.length, sha256: digest });
+                bytes += buf.length;
+            }
+            if (problem) {
+                errors.push(`--results: result ${id} (${r.entry}) cannot be published: ${problem} — run prepare again`);
+                continue;
+            }
+            for (const s of staged)
+                add(s.part, s.blob, s.filename);
+            let preview;
+            const taken = opts.previews?.get(id);
+            if (taken) {
+                let png;
+                try {
+                    png = fs.readFileSync(taken.file);
+                }
+                catch {
+                    png = null;
+                }
+                const size = png ? pngSize(png) : null;
+                if (png && size) {
+                    const part = `result.${id}.preview`;
+                    add(part, new Blob([png], { type: "image/png" }), `preview-${id}.png`);
+                    preview = { part, bytes: png.length, sha256: crypto.createHash("sha256").update(png).digest("hex"), width: size.width, height: size.height };
+                }
+            }
+            out.push({ id, entry: r.entry, files, remote_hosts: r.remote_hosts, ...(preview ? { preview } : {}) });
+            sentResults.push({ id, entry: r.entry, files: files.length, bytes, preview: !!preview, ...(preview && taken ? { preview_file: taken.file } : {}) });
+        }
+        if (out.length > 0)
+            add("results.json", jsonPart({ result_contract_version: "1.0.0", results: out }), "results.json");
+    }
+    const body = parts.reduce((sum, p) => sum + p.blob.size + PART_OVERHEAD_BYTES, 0) + 128;
+    if (body > budget) {
+        const resultBytes = sentResults.reduce((sum, r) => sum + r.bytes, 0);
+        errors.push(`the upload would be ${mb(body)}, over the ${mb(budget)} the endpoint takes — the chosen results are ${mb(resultBytes)} of it: publish fewer or smaller results`);
+    }
+    const form = new FormData();
+    form.append("batch_index", String(batchIndex));
+    form.append("results_only", "1");
+    for (const p of parts)
+        form.append(p.name, p.blob, p.filename);
+    return {
+        form,
+        errors,
+        notes,
+        sent: {
+            transcript_bytes: 0,
+            transcript_compressed: false,
+            subagents: 0,
+            enrichment: [],
+            results: sentResults,
+            body_bytes: body,
+            budget_bytes: budget,
+        },
+    };
+}
 export async function uploadPrepared(opts) {
     if (!isAllowedUploadUrl(opts.url))
         throw new UsageError(`refusing to upload to ${opts.url}: not an ElasticFlow Share endpoint`);
@@ -517,6 +658,65 @@ export async function uploadPrepared(opts) {
     const taken = opts.capturePreview === null
         ? { previews: new Map(), notes: [] }
         : await takeResultPreviews(opts.dir, opts.resultIds, opts.capturePreview);
+    const doFetch = opts.fetchImpl ?? fetch;
+    const postBatch = async (form) => {
+        const res = await doFetch(opts.url, { method: "POST", headers: { "X-Upload-Ticket": opts.ticket }, body: form, redirect: "manual" });
+        if ([301, 302, 303, 307, 308].includes(res.status) || res.type === "opaqueredirect") {
+            try {
+                await res.body?.cancel();
+            }
+            catch { /* nothing to read */ }
+            const to = res.headers.get("location");
+            throw new Error(`the upload was not completed: ${opts.url} answered ${res.status}, a redirect to ${to ? to.slice(0, 300) : "an address it did not give"} — ef-share does not follow redirects, so nothing was sent there`);
+        }
+        const text = await res.text();
+        let response = text;
+        try {
+            response = JSON.parse(text);
+        }
+        catch { /* a proxy's html error page stays text */ }
+        return { res, response };
+    };
+    // Multi-batch path (FR-083 BT-07): when > MAX_RESULTS_PER_HTTP_BATCH results are chosen
+    // (up to 2,000), send transcript + first batch as batch_index=0 and remaining chunks as
+    // append batches (`results_only=1`) over the same 30m multi-batch ticket!
+    if (opts.resultIds.length > MAX_RESULTS_PER_HTTP_BATCH && opts.resultIds.length <= MAX_RESULTS_PER_UPLOAD) {
+        const chunks = [];
+        for (let i = 0; i < opts.resultIds.length; i += MAX_RESULTS_PER_HTTP_BATCH) {
+            chunks.push(opts.resultIds.slice(i, i + MAX_RESULTS_PER_HTTP_BATCH));
+        }
+        const batch0 = buildUploadPlan(opts.dir, chunks[0], { budgetBytes: opts.budgetBytes, previews: taken.previews, serverLimits: opts.serverLimits });
+        if (batch0.errors.length > 0)
+            throw new UsageError(nothingUploaded(batch0.errors));
+        batch0.form.append("batch_index", "0");
+        const appendPlans = chunks.slice(1).map((ids, idx) => buildResultsAppendBatchPlan(opts.dir, ids, idx + 1, { budgetBytes: opts.budgetBytes, previews: taken.previews }));
+        const allErrors = appendPlans.flatMap((p) => p.errors);
+        if (allErrors.length > 0)
+            throw new UsageError(nothingUploaded(allErrors));
+        let last = await postBatch(batch0.form);
+        const allSentResults = [...batch0.sent.results];
+        let totalBodyBytes = batch0.sent.body_bytes;
+        const notes = [...taken.notes, ...batch0.notes];
+        if (last.res.ok) {
+            for (const ap of appendPlans) {
+                last = await postBatch(ap.form);
+                allSentResults.push(...ap.sent.results);
+                totalBodyBytes += ap.sent.body_bytes;
+                notes.push(...ap.notes);
+                if (!last.res.ok)
+                    break;
+            }
+        }
+        const accepted = last.response && typeof last.response === "object" ? last.response["accepted"] : undefined;
+        return {
+            ok: last.res.ok,
+            status: last.res.status,
+            response: last.response,
+            sent: { ...batch0.sent, results: allSentResults, body_bytes: totalBodyBytes },
+            staged: !!accepted && typeof accepted === "object",
+            notes,
+        };
+    }
     let plan = buildUploadPlan(opts.dir, opts.resultIds, { budgetBytes: opts.budgetBytes, previews: taken.previews, serverLimits: opts.serverLimits });
     // A picture is a nicety: when it is what pushes the request over the limit, send without it.
     if (plan.errors.some((e) => e.startsWith("the upload would be")) && taken.previews.size > 0) {
@@ -529,24 +729,9 @@ export async function uploadPrepared(opts) {
     }
     if (plan.errors.length > 0)
         throw new UsageError(nothingUploaded(plan.errors));
-    const doFetch = opts.fetchImpl ?? fetch;
     // Never follow a redirect: a 307/308 would send the body and the ticket again, to wherever it
     // points (review 2026-11-20, A-6). The answer is taken as it comes, and a redirect is a failed request.
-    const res = await doFetch(opts.url, { method: "POST", headers: { "X-Upload-Ticket": opts.ticket }, body: plan.form, redirect: "manual" });
-    if ([301, 302, 303, 307, 308].includes(res.status) || res.type === "opaqueredirect") {
-        try {
-            await res.body?.cancel();
-        }
-        catch { /* nothing to read */ }
-        const to = res.headers.get("location");
-        throw new Error(`the upload was not completed: ${opts.url} answered ${res.status}, a redirect to ${to ? to.slice(0, 300) : "an address it did not give"} — ef-share does not follow redirects, so nothing was sent there`);
-    }
-    const text = await res.text();
-    let response = text;
-    try {
-        response = JSON.parse(text);
-    }
-    catch { /* a proxy's html error page stays text */ }
+    const { res, response } = await postBatch(plan.form);
     const accepted = response && typeof response === "object" ? response["accepted"] : undefined;
     const staged = !!accepted && typeof accepted === "object";
     const notes = [...taken.notes, ...plan.notes];

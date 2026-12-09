@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-09
+
+### Fixed
+- **Bundled multi-file HTML deliverables (Vite, Three.js, React/Vue/Svelte SPAs).**
+  `prepare` and `describeResult` now walk `dist` / `build` / `out` outputs,
+  automatically promote unbuilt bundler source HTML (`<script src="/src/…">`
+  importing bare npm packages without an `importmap` or stylesheets in JS) to its
+  fresh compiled `{dist,build,out}/<entry>.html`, bundle site-root-relative
+  (`/assets/…`, `/cover.jpg`, CSS `url(/assets/…woff2)`), document-relative
+  (`assets/lazy.css`), and dynamically concatenated JS asset directories
+  (`'/textures/' + name + '.jpg'`) confined inside the page's folder, and rewrite
+  root-relative URLs with an isolated in-memory `Storage` fallback during
+  headless preview capture.
+
 ## [0.14.0] - 2026-11-25
 
 ### Added
@@ -448,7 +462,8 @@ Initial public release of the `ef-share` Claude Code plugin.
 
 <!-- Releases are tagged in elasticflowapp/plugins from v0.8.0 on. 0.5.0–0.7.0 were published
      before that: each links to the commit that published it (its share/ tree). -->
-[Unreleased]: https://github.com/elasticflowapp/plugins/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/elasticflowapp/plugins/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/elasticflowapp/plugins/releases/tag/v0.14.1
 [0.14.0]: https://github.com/elasticflowapp/plugins/releases/tag/v0.14.0
 [0.13.0]: https://github.com/elasticflowapp/plugins/releases/tag/v0.13.0
 [0.12.2]: https://github.com/elasticflowapp/plugins/releases/tag/v0.12.2
