@@ -95,6 +95,75 @@ export function snapshotOf(raw) {
   return cut === -1 ? "" : raw.slice(0, cut + 1)
 }
 
+const AG_EFFORT_SYNONYMS = {
+  minimal: "minimal",
+  min: "minimal",
+  none: "minimal",
+  low: "low",
+  med: "medium",
+  medium: "medium",
+  default: "medium",
+  normal: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  "x-high": "xhigh",
+  x_high: "xhigh",
+  extrahigh: "xhigh",
+  "extra-high": "xhigh",
+  extra_high: "xhigh",
+  veryhigh: "xhigh",
+  very_high: "xhigh",
+  "very-high": "xhigh",
+  max: "max",
+  ultra: "max",
+  ultrahigh: "max",
+  "ultra-high": "max",
+  ultra_high: "max",
+}
+
+const AG_TRAILING_EFFORT_RE =
+  /(?:[-_\s/]+|\s*\(\s*|\s*\[\s*)(x[-_]?high|extra[-_]?high|very[-_]?high|ultra[-_]?high|minimal|medium|high|max|ultra|low|med)(?:\s*\)|\s*\])?$/i
+
+function normalizeAgEffort(raw) {
+  if (typeof raw !== "string") return null
+  const cleaned = raw.trim().toLowerCase().replace(/^effort[:\s_-]+/, "")
+  if (!cleaned) return null
+  return Object.hasOwn(AG_EFFORT_SYNONYMS, cleaned) ? AG_EFFORT_SYNONYMS[cleaned] : null
+}
+
+/**
+ * Distinct neural models and reasoning efforts recorded on `PLANNER_RESPONSE`
+ * steps in an Antigravity transcript.
+ */
+export function extractTranscriptModelContext(jsonl) {
+  const models = []
+  const efforts = []
+  for (const line of jsonl.split("\n")) {
+    const s = line.trim()
+    if (!s) continue
+    let rec
+    try {
+      rec = JSON.parse(s)
+    } catch {
+      continue
+    }
+    if (!isObj(rec) || rec.type !== "PLANNER_RESPONSE") continue
+    const rawModel = typeof rec.model === "string" ? rec.model.trim() : ""
+    if (rawModel && rawModel !== "unknown" && !/^<.*>$/.test(rawModel)) {
+      if (!models.includes(rawModel)) models.push(rawModel)
+    }
+    const explicit = normalizeAgEffort(rec.effort ?? rec.thinking_level)
+    if (explicit) {
+      if (!efforts.includes(explicit)) efforts.push(explicit)
+    } else if (rawModel) {
+      const m = AG_TRAILING_EFFORT_RE.exec(rawModel)
+      const extracted = m ? normalizeAgEffort(m[1]) : null
+      if (extracted && !efforts.includes(extracted)) efforts.push(extracted)
+    }
+  }
+  return { models, efforts }
+}
+
 /** What `prepare` reports about a transcript: its steps, and whether a person has said anything in it. */
 export function describeTranscript(jsonl) {
   let steps = 0

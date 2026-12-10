@@ -16,7 +16,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
-  conversationOfPath, dataDirs, describeTranscript, findTranscript, isConversationId, publishMarker, sessionFolders, sessionHeader, snapshotConversationId, snapshotOf,
+  conversationOfPath, dataDirs, describeTranscript, extractTranscriptModelContext, findTranscript, isConversationId, publishMarker, sessionFolders, sessionHeader, snapshotConversationId, snapshotOf,
   surfaceOf,
 } from "./lib/transcript.mjs"
 import { groupCandidates, selectRedactions, uploadSnapshot } from "./lib/upload.mjs"
@@ -164,6 +164,7 @@ function prepare(f) {
   const whole = snapshotOf(readText(file, "the transcript"))
   const info = describeTranscript(whole)
   if (info.userInputs === 0) fail("this conversation has no messages to publish yet", 2)
+  const modelCtx = extractTranscriptModelContext(whole)
   // From inside the session, the publish starts where the snapshot ends; a
   // session published from a terminal later has no such point.
   const inSession = current !== null && recorded === current
@@ -191,6 +192,8 @@ function prepare(f) {
     snapshot,
     conversation_id: recorded,
     surface: surfaceOf(dataDir),
+    models: modelCtx.models,
+    efforts: modelCtx.efforts,
     steps: info.steps,
     bytes: Buffer.byteLength(body),
   })
