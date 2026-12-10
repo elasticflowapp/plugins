@@ -16,7 +16,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { codexHome, describeRollout, findRollout, isThreadId, publishMarker, rolloutThreadId, sessionFolders, snapshotOf } from "./lib/rollout.mjs"
+import { codexHome, describeRollout, extractRolloutModelContext, findRollout, isThreadId, publishMarker, rolloutThreadId, sessionFolders, snapshotOf } from "./lib/rollout.mjs"
 import { groupCandidates, selectRedactions, uploadSnapshot } from "./lib/upload.mjs"
 import {
   VERIFY_LIMIT_MS, bounded, listId, listResultsBounded, pagesFromAnswer, parseResultSelection, planResultsUploadBatches, readListing, resultsForDisplay, roomForResults,
@@ -142,10 +142,11 @@ function prepare(f) {
   const whole = snapshotOf(raw)
   const info = describeRollout(whole)
   if (info.contentRecords === 0) fail("this session has no messages or tool calls to publish yet", 2)
+  const modelCtx = extractRolloutModelContext(whole, codexHome())
   // From inside the session, the publish starts where the snapshot ends; a
   // session published from a terminal later has no such point.
   const inSession = current !== null && recorded === current
-  const body = inSession ? whole + publishMarker(whole, clientVersion()) + "\n" : whole
+  const body = inSession ? whole + publishMarker(whole, clientVersion(), modelCtx) + "\n" : whole
   const snapshot = path.join(workDir(f), `${recorded}.rollout.jsonl`)
   try {
     // what an earlier publish kept beside a snapshot of this name (a folder given with --out is used again):
@@ -162,6 +163,9 @@ function prepare(f) {
     thread_id: recorded,
     cli_version: info.cliVersion,
     originator: info.originator,
+    models: modelCtx.models,
+    efforts: modelCtx.efforts,
+    ...(Object.keys(modelCtx.modelDisplayNames).length > 0 ? { model_display_names: modelCtx.modelDisplayNames } : {}),
     // of the snapshot as written: the marker, when there is one, is its last record
     records: info.records + (inSession ? 1 : 0),
     bytes: Buffer.byteLength(body),

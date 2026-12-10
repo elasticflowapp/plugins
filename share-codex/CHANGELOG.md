@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-09
+
+### Fixed
+- **Model tier and reasoning effort detection.** `prepare` now extracts all distinct neural models and reasoning efforts recorded across the rollout (`turn_context`, `thread_settings_applied`, `world_state`, `token_usage_record`, and `session_meta`) together with official display names from `$CODEX_HOME/models_cache.json` (`GPT-6.2-Sol`, `GPT-6.2-Astra`, `GPT-6.1 Terra`, `GPT-Reserve`, `Codex Auto Review`), reporting them in `prepare` output and carrying them on the in-session publish marker.
+
 ## [0.4.1] - 2026-12-09
 
 ### Fixed

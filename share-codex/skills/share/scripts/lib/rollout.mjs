@@ -251,6 +251,142 @@ export function rolloutThreadId(jsonl) {
   return null
 }
 
+const EFFORT_SYNONYM_MAP = {
+  minimal: "minimal",
+  min: "minimal",
+  none: "minimal",
+  low: "low",
+  med: "medium",
+  medium: "medium",
+  default: "medium",
+  normal: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  "x-high": "xhigh",
+  x_high: "xhigh",
+  extrahigh: "xhigh",
+  "extra-high": "xhigh",
+  extra_high: "xhigh",
+  veryhigh: "xhigh",
+  very_high: "xhigh",
+  "very-high": "xhigh",
+  max: "max",
+  ultra: "max",
+  ultrahigh: "max",
+  "ultra-high": "max",
+  ultra_high: "max",
+}
+
+const MODEL_CACHE_MAX_BYTES = 4 * 1024 * 1024
+
+function nonEmptyStr(...vals) {
+  for (const v of vals) {
+    if (typeof v === "string" && v.trim() !== "") return v
+  }
+  return null
+}
+
+function normalizeRolloutEffort(raw) {
+  if (typeof raw !== "string") return null
+  const cleaned = raw.trim().toLowerCase().replace(/^effort[:\s_-]+/, "")
+  if (!cleaned) return null
+  return Object.hasOwn(EFFORT_SYNONYM_MAP, cleaned) ? EFFORT_SYNONYM_MAP[cleaned] : cleaned
+}
+
+function isLocalFilteredKey(k) {
+  return INSTRUCTIONS_KEY.test(k) || CATALOGUE_KEY.test(k) || ACCOUNT_KEY.test(k)
+}
+
+function readCodexModelDisplayNames(models, home) {
+  const out = {}
+  if (!home || typeof home !== "string" || !Array.isArray(models) || models.length === 0) return out
+  try {
+    const file = path.join(home, "models_cache.json")
+    const st = fs.statSync(file)
+    if (!st.isFile() || st.size > MODEL_CACHE_MAX_BYTES) return out
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"))
+    const entries = Array.isArray(parsed?.models) ? parsed.models : []
+    const wanted = new Set(models)
+    for (const entry of entries) {
+      if (!isObj(entry)) continue
+      const slug = typeof entry.slug === "string" ? entry.slug.trim() : ""
+      const display = typeof entry.display_name === "string" ? entry.display_name.trim() : ""
+      if (!slug || !display || !wanted.has(slug)) continue
+      if (slug.length > 120 || display.length > 120 || isLocalFilteredKey(slug)) continue
+      out[slug] = display
+    }
+  } catch {
+    /* models_cache.json is optional best-effort local catalog metadata */
+  }
+  return out
+}
+
+/**
+ * Distinct neural models and reasoning efforts recorded in the rollout's own
+ * bookkeeping (`turn_context`, `thread_settings_applied`, `world_state`,
+ * `token_usage_record`, `session_meta`), plus optional official `display_name`
+ * entries from `$CODEX_HOME/models_cache.json` for those models.
+ */
+export function extractRolloutModelContext(jsonl, home = null) {
+  const models = []
+  const efforts = []
+  const pushModel = (v) => {
+    if (typeof v !== "string") return
+    const m = v.trim()
+    if (m && m !== "unknown" && !/^<.*>$/.test(m) && !models.includes(m)) models.push(m)
+  }
+  const pushEffort = (v) => {
+    const e = normalizeRolloutEffort(v)
+    if (e && !efforts.includes(e)) efforts.push(e)
+  }
+  const readTurnContainer = (c) => {
+    if (!isObj(c)) return
+    const cm = isObj(c.collaboration_mode) && isObj(c.collaboration_mode.settings) ? c.collaboration_mode.settings : null
+    pushModel(c.model)
+    if (cm) pushModel(cm.model)
+    pushEffort(nonEmptyStr(c.effort, c.reasoning_effort, cm?.reasoning_effort, cm?.effort))
+  }
+  for (const line of jsonl.split("\n")) {
+    const s = line.trim()
+    if (!s) continue
+    let rec
+    try {
+      rec = JSON.parse(s)
+    } catch {
+      continue
+    }
+    if (!isObj(rec) || !isObj(rec.payload)) continue
+    const p = rec.payload
+    if (rec.type === "turn_context") {
+      readTurnContainer(p)
+    } else if (rec.type === "event_msg" && p.type === "thread_settings_applied") {
+      readTurnContainer(isObj(p.thread_settings) ? p.thread_settings : p)
+    } else if (rec.type === "world_state" && isObj(p.state)) {
+      const st = p.state
+      const sm = isObj(st.model) ? st.model : null
+      const cm = isObj(st.collaboration_mode) ? st.collaboration_mode : null
+      if (sm) {
+        pushModel(nonEmptyStr(sm.model, sm.slug))
+        pushEffort(nonEmptyStr(sm.effort, sm.reasoning_effort))
+      }
+      if (cm) {
+        pushModel(cm.model)
+        if (isObj(cm.settings)) pushEffort(nonEmptyStr(cm.settings.reasoning_effort, cm.settings.effort))
+      }
+    } else if (rec.type === "token_usage_record") {
+      pushModel(p.model)
+    } else if (rec.type === "session_meta") {
+      pushModel(p.model)
+      pushEffort(nonEmptyStr(p.effort, p.reasoning_effort))
+    }
+  }
+  return {
+    models,
+    efforts,
+    modelDisplayNames: readCodexModelDisplayNames(models, home),
+  }
+}
+
 /**
  * The record `prepare` appends to a snapshot taken from inside the session being
  * published: "the publish of this session starts here". Codex writes a step to
@@ -258,7 +394,7 @@ export function rolloutThreadId(jsonl) {
  * nothing of the publishing flow — this is how the server knows that the last
  * turn asked for it, and keeps that turn off the page.
  */
-export function publishMarker(jsonl, clientVersion) {
+export function publishMarker(jsonl, clientVersion, modelContext = null) {
   let last = -1
   for (const line of jsonl.split("\n")) {
     if (!line.trim()) continue
@@ -269,10 +405,26 @@ export function publishMarker(jsonl, clientVersion) {
       /* not ours to fix */
     }
   }
+  const models = Array.isArray(modelContext?.models) ? modelContext.models.filter((m) => typeof m === "string" && m && !isLocalFilteredKey(m)) : []
+  const efforts = Array.isArray(modelContext?.efforts) ? modelContext.efforts.filter((e) => typeof e === "string" && e && !isLocalFilteredKey(e)) : []
+  const displayNames = isObj(modelContext?.modelDisplayNames)
+    ? Object.fromEntries(
+        Object.entries(modelContext.modelDisplayNames).filter(
+          ([k, v]) => typeof k === "string" && typeof v === "string" && k && v && !isLocalFilteredKey(k),
+        ),
+      )
+    : {}
   return JSON.stringify({
     timestamp: null,
     ordinal: last + 1,
     type: "ef_share",
-    payload: { event: "publish_started", client: "ef-share-codex", client_version: clientVersion ?? null },
+    payload: {
+      event: "publish_started",
+      client: "ef-share-codex",
+      client_version: clientVersion ?? null,
+      ...(models.length > 0 ? { models } : {}),
+      ...(efforts.length > 0 ? { efforts } : {}),
+      ...(Object.keys(displayNames).length > 0 ? { model_display_names: displayNames } : {}),
+    },
   })
 }
