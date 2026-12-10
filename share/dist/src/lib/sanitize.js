@@ -155,7 +155,7 @@ const KEEP_FIELDS = new Set([
     "version", "entrypoint", "cwd", "gitBranch", "userType",
     "isSidechain", "isMeta", "isCompactSummary", "isVisibleInTranscriptOnly",
     "turnOrigin", "origin", "promptSource", "scheduledTaskId", "scheduledFireId",
-    "permissionMode", "mode", "effort", "perTurnEffort", "requestedModel", "thinkingDurationMs",
+    "permissionMode", "mode", "effort", "perTurnEffort", "reasoningEffort", "reasoning_effort", "requestedModel", "thinkingDurationMs",
     "attributionAgent", "attributionSkill", "attributionPlugin", "attributionMcpServer", "attributionMcpTool",
     // content
     "message", "attachment", "content", "level", "summary", "aiTitle", "customTitle",

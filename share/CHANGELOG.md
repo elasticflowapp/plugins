@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-09
+
+### Fixed
+- **Reasoning effort preservation.** `sanitizeRecord` now preserves `reasoningEffort` and `reasoning_effort` envelope fields alongside `effort` and `perTurnEffort`.
+
 ## [0.14.1] - 2026-12-09
 
 ### Fixed
@@ -462,7 +467,8 @@ Initial public release of the `ef-share` Claude Code plugin.
 
 <!-- Releases are tagged in elasticflowapp/plugins from v0.8.0 on. 0.5.0–0.7.0 were published
      before that: each links to the commit that published it (its share/ tree). -->
-[Unreleased]: https://github.com/elasticflowapp/plugins/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/elasticflowapp/plugins/compare/v0.14.2...HEAD
+[0.14.2]: https://github.com/elasticflowapp/plugins/releases/tag/v0.14.2
 [0.14.1]: https://github.com/elasticflowapp/plugins/releases/tag/v0.14.1
 [0.14.0]: https://github.com/elasticflowapp/plugins/releases/tag/v0.14.0
 [0.13.0]: https://github.com/elasticflowapp/plugins/releases/tag/v0.13.0

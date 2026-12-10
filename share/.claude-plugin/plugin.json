@@ -1,6 +1,6 @@
 {
   "name": "ef-share",
-  "version": "0.14.1",
+  "version": "0.14.2",
   "description": "Share Claude Code sessions to ElasticFlow",
   "mcpServers": {
     "share": {
